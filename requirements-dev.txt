@@ -1,5 +1,12 @@
 -r requirements.txt
+certifi==2026.11.20
+httpcore==1.0.9
 httpx==0.29.0
+hypothesis==6.170.28
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
 pytest==9.1.1
 pytest-asyncio==1.5.0
-hypothesis==6.170.28
+sortedcontainers==2.4.0
