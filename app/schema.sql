@@ -1,0 +1,61 @@
+-- Rule sets are immutable once published. A new version is a new row.
+CREATE TABLE IF NOT EXISTS rule_sets (
+    version      INT          PRIMARY KEY,
+    doc          JSONB        NOT NULL,
+    checksum     TEXT         NOT NULL,
+    activate_at  TIMESTAMPTZ  NOT NULL,
+    published_at TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    note         TEXT
+);
+
+-- Every quote stores the exact input (cart + customer facts) and output,
+-- so it can be replayed under its version and audited months later.
+CREATE TABLE IF NOT EXISTS quotes (
+    id          UUID         PRIMARY KEY,
+    version     INT          NOT NULL REFERENCES rule_sets(version),
+    request     JSONB        NOT NULL,
+    result      JSONB        NOT NULL,
+    total       BIGINT       NOT NULL,
+    replica     TEXT,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS quotes_created_at ON quotes (created_at);
+
+-- One row per (customer, limited offer): the "latch" that makes
+-- once-per-N-days safe across replicas. Taken with a conditional upsert.
+CREATE TABLE IF NOT EXISTS offer_claims (
+    customer_id  TEXT         NOT NULL,
+    rule_id      TEXT         NOT NULL,
+    order_id     UUID         NOT NULL,
+    status       TEXT         NOT NULL CHECK (status IN ('held', 'confirmed', 'released')),
+    claimed_at   TIMESTAMPTZ  NOT NULL,
+    hold_until   TIMESTAMPTZ,
+    window_days  INT          NOT NULL,
+    PRIMARY KEY (customer_id, rule_id)
+);
+CREATE INDEX IF NOT EXISTS offer_claims_order ON offer_claims (order_id);
+
+-- Append-only audit of every claim attempt (won or lost).
+CREATE TABLE IF NOT EXISTS claim_log (
+    id           BIGSERIAL    PRIMARY KEY,
+    customer_id  TEXT         NOT NULL,
+    rule_id      TEXT         NOT NULL,
+    order_id     UUID         NOT NULL,
+    outcome      TEXT         NOT NULL,
+    at           TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp()
+);
+
+-- An order redeems exactly one quote (quote_id UNIQUE = natural idempotency key).
+CREATE TABLE IF NOT EXISTS orders (
+    id           UUID         PRIMARY KEY,
+    quote_id     UUID         NOT NULL UNIQUE REFERENCES quotes(id),
+    customer_id  TEXT,
+    status       TEXT         NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled')),
+    version      INT          NOT NULL,
+    request      JSONB        NOT NULL,
+    result       JSONB        NOT NULL,
+    total        BIGINT       NOT NULL,
+    lost_offers  JSONB        NOT NULL DEFAULT '[]',
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);

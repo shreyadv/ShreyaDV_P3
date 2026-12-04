@@ -1,0 +1,327 @@
+"""HTTP API. Thin layer: validation, persistence, wiring. Pricing logic lives
+in app/pricing (pure), concurrency-sensitive redemption in app/orders.py."""
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from . import orders as orders_mod
+from .config import settings
+from .db import create_pool
+from .pricing.compiler import compile_ruleset
+from .pricing.engine import CartLine, PricingContext, price_cart
+from .pricing.rules import parse_ruleset
+from .versions import VersionCache
+
+MAX_UNITS_PER_CART = 2_000
+
+
+# ------------------------------------------------------------------ models
+class LineIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    line_id: str = Field(min_length=1, max_length=64)
+    sku: str = Field(min_length=1, max_length=64)
+    category: str = Field(default="", max_length=64)
+    unit_price: int = Field(ge=0, le=10**10)
+    qty: int = Field(ge=1, le=1000)
+
+
+class CustomerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=64)
+    visit_number: int | None = Field(default=None, ge=1)
+
+
+class QuoteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    branch_id: str | None = None
+    customer: CustomerIn | None = None
+    lines: list[LineIn] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _check(self) -> "QuoteIn":
+        if len({line.line_id for line in self.lines}) != len(self.lines):
+            raise ValueError("line_id must be unique")
+        if sum(line.qty for line in self.lines) > MAX_UNITS_PER_CART:
+            raise ValueError(f"cart exceeds {MAX_UNITS_PER_CART} units")
+        return self
+
+
+class PublishIn(BaseModel):
+    rules: list[dict]
+    activate_at: datetime | None = None
+    note: str | None = None
+
+
+class OrderIn(BaseModel):
+    quote_id: uuid.UUID
+
+
+class SimulateIn(BaseModel):
+    rules: list[dict]
+    since: datetime | None = None
+    until: datetime | None = None
+    limit: int = Field(default=5_000, ge=1, le=50_000)
+
+
+# ------------------------------------------------------------------ state
+class State:
+    pool = None
+    versions = VersionCache()
+    poller: asyncio.Task | None = None
+    engine_ms: deque = deque(maxlen=5_000)
+    counters: dict = {"quotes": 0, "replays": 0, "orders": 0, "budget_exhausted": 0}
+
+
+S = State()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    S.pool = await create_pool(settings.database_url, settings.pool_size)
+    await S.versions.refresh(S.pool)
+    S.poller = asyncio.create_task(S.versions.poll_forever(S.pool, settings.poll_interval_ms / 1000))
+    yield
+    S.poller.cancel()
+    await S.pool.close()
+
+
+app = FastAPI(title="Promotion & pricing engine", lifespan=lifespan)
+
+
+# ------------------------------------------------------------------ helpers
+def _lines(request: dict) -> list[CartLine]:
+    return [
+        CartLine(l["line_id"], l["sku"], l.get("category", ""), l["unit_price"], l["qty"])
+        for l in request["lines"]
+    ]
+
+
+def _ctx(request: dict) -> PricingContext:
+    c = request.get("customer") or {}
+    return PricingContext(
+        customer_id=c.get("id"),
+        visit_number=c.get("visit_number"),
+        blocked_offers=tuple(request.get("blocked_offers", [])),
+    )
+
+
+def _price(snapshot, request: dict) -> dict:
+    t0 = time.perf_counter()
+    result = price_cart(snapshot, _lines(request), _ctx(request), node_budget=settings.node_budget)
+    S.engine_ms.append((time.perf_counter() - t0) * 1000)
+    if result["trace"]["search"]["budget_exhausted"]:
+        S.counters["budget_exhausted"] += 1
+    return result
+
+
+async def _snapshot(version: int):
+    snap = await S.versions.get(version, S.pool)
+    if snap is None:
+        raise HTTPException(404, {"error": "unknown_version", "version": version})
+    return snap
+
+
+def _needs_claim_lookup(snapshot, lines: list[CartLine]) -> bool:
+    if any(r.limit for r in snapshot.candidate_item_rules(lines)):
+        return True
+    return any(r.limit for r in snapshot.order_rules)
+
+
+# ------------------------------------------------------------------ rule sets
+@app.post("/rulesets", status_code=201)
+async def publish(body: PublishIn):
+    try:
+        doc = parse_ruleset({"rules": body.rules})
+        compile_ruleset(0, doc)  # reject anything that would not compile
+    except ValidationError as e:
+        raise HTTPException(422, {"error": "invalid_ruleset", "details": e.errors(include_url=False, include_context=False)})
+    activate_at = body.activate_at or (
+        datetime.now(timezone.utc) + timedelta(milliseconds=settings.activation_delay_ms)
+    )
+    async with S.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(72002)")  # serialise version numbering
+            version = await conn.fetchval("SELECT COALESCE(MAX(version), 0) + 1 FROM rule_sets")
+            snap = compile_ruleset(version, doc)
+            await conn.execute(
+                "INSERT INTO rule_sets (version, doc, checksum, activate_at, note) VALUES ($1, $2, $3, $4, $5)",
+                version, doc.model_dump(mode="json"), snap.checksum, activate_at, body.note,
+            )
+    return {"version": version, "activate_at": activate_at.isoformat(), "checksum": snap.checksum,
+            "rules": len(doc.rules)}
+
+
+@app.get("/rulesets/active")
+async def active_ruleset():
+    snap = S.versions.active()
+    if snap is None:
+        raise HTTPException(503, {"error": "no_active_ruleset"})
+    return {"version": snap.version, "checksum": snap.checksum, "rules": len(snap.rules),
+            "replica": settings.replica_id}
+
+
+@app.get("/rulesets/{version}")
+async def get_ruleset(version: int):
+    row = await S.pool.fetchrow("SELECT * FROM rule_sets WHERE version = $1", version)
+    if row is None:
+        raise HTTPException(404, {"error": "unknown_version"})
+    return {"version": version, "checksum": row["checksum"], "activate_at": row["activate_at"].isoformat(),
+            "note": row["note"], **row["doc"]}
+
+
+# ------------------------------------------------------------------ quotes
+@app.post("/quotes", status_code=201)
+async def create_quote(body: QuoteIn):
+    snapshot = S.versions.active()  # ONE snapshot for the whole quote
+    if snapshot is None:
+        raise HTTPException(503, {"error": "no_active_ruleset"})
+    request = body.model_dump(mode="json")
+    lines = _lines(request)
+    blocked: list[str] = []
+    if body.customer and _needs_claim_lookup(snapshot, lines):
+        blocked = await orders_mod.active_claims(S.pool, body.customer.id)
+    request["blocked_offers"] = blocked
+    result = _price(snapshot, request)
+    quote_id = uuid.uuid4()
+    await S.pool.execute(
+        "INSERT INTO quotes (id, version, request, result, total, replica) VALUES ($1, $2, $3, $4, $5, $6)",
+        quote_id, snapshot.version, request, result, result["total"], settings.replica_id,
+    )
+    S.counters["quotes"] += 1
+    return {"quote_id": str(quote_id), **result}
+
+
+async def _quote_row(quote_id: uuid.UUID):
+    row = await S.pool.fetchrow("SELECT * FROM quotes WHERE id = $1", quote_id)
+    if row is None:
+        raise HTTPException(404, {"error": "quote_not_found"})
+    return row
+
+
+@app.get("/quotes/{quote_id}")
+async def get_quote(quote_id: uuid.UUID):
+    row = await _quote_row(quote_id)
+    return {"quote_id": str(row["id"]), "created_at": row["created_at"].isoformat(),
+            "request": row["request"], **row["result"]}
+
+
+@app.get("/quotes/{quote_id}/replay")
+async def replay_quote(quote_id: uuid.UUID):
+    row = await _quote_row(quote_id)
+    snapshot = await _snapshot(row["version"])
+    replayed = _price(snapshot, row["request"])
+    original = row["result"]
+    S.counters["replays"] += 1
+    return {
+        "quote_id": str(quote_id),
+        "version": row["version"],
+        "match": replayed == original,
+        "total_match": replayed["total"] == original["total"],
+        "trace_match": replayed["trace"] == original["trace"],
+        "original_total": original["total"],
+        "replayed_total": replayed["total"],
+        "replayed": replayed,
+    }
+
+
+# ------------------------------------------------------------------ orders
+@app.post("/orders")
+async def create_order(body: OrderIn):
+    row = await _quote_row(body.quote_id)
+    snapshot = await _snapshot(row["version"])
+
+    def reprice(blocked: list[str]) -> dict:
+        req = dict(row["request"])
+        req["blocked_offers"] = blocked
+        return _price(snapshot, req)
+
+    order, created = await orders_mod.place_order(S.pool, row, snapshot, reprice, settings.order_hold_minutes)
+    S.counters["orders"] += int(created)
+    return JSONResponse(order, status_code=201 if created else 200)
+
+
+@app.get("/orders/{order_id}")
+async def get_order(order_id: uuid.UUID):
+    row = await S.pool.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+    if row is None:
+        raise HTTPException(404, {"error": "order_not_found"})
+    return orders_mod._order_view(row)
+
+
+@app.post("/orders/{order_id}/confirm")
+async def confirm(order_id: uuid.UUID):
+    code, body = await orders_mod.confirm_order(S.pool, order_id, _snapshot)
+    return JSONResponse(body, status_code=code)
+
+
+@app.post("/orders/{order_id}/cancel")
+async def cancel(order_id: uuid.UUID):
+    code, body = await orders_mod.cancel_order(S.pool, order_id)
+    return JSONResponse(body, status_code=code)
+
+
+# ------------------------------------------------------------------ simulation (level 3)
+@app.post("/simulate")
+async def simulate(body: SimulateIn):
+    """What would past quotes have cost under a DRAFT rule set? Read-only."""
+    try:
+        draft = compile_ruleset(-1, parse_ruleset({"rules": body.rules}))
+    except ValidationError as e:
+        raise HTTPException(422, {"error": "invalid_ruleset", "details": e.errors(include_url=False, include_context=False)})
+    until = body.until or datetime.now(timezone.utc)
+    since = body.since or (until - timedelta(days=7))
+    rows = await S.pool.fetch(
+        "SELECT id, request, total FROM quotes WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at, id LIMIT $3",
+        since, until, body.limit,
+    )
+    current = draft_total = changed = 0
+    deltas = []
+    for r in rows:
+        new = price_cart(draft, _lines(r["request"]), _ctx(r["request"]), node_budget=settings.node_budget)["total"]
+        current += r["total"]
+        draft_total += new
+        if new != r["total"]:
+            changed += 1
+            deltas.append((new - r["total"], str(r["id"])))
+    deltas.sort(key=lambda d: (-abs(d[0]), d[1]))
+    return {
+        "window": {"since": since.isoformat(), "until": until.isoformat()},
+        "quotes": len(rows),
+        "current_total": current,
+        "draft_total": draft_total,
+        "delta": draft_total - current,
+        "quotes_changed": changed,
+        "largest_changes": [{"quote_id": q, "delta": d} for d, q in deltas[:10]],
+    }
+
+
+# ------------------------------------------------------------------ ops
+@app.get("/health")
+async def health():
+    snap = S.versions.active()
+    ok = S.pool is not None and time.time() - S.versions.last_poll_ok < 10
+    return JSONResponse(
+        {"status": "ok" if ok else "degraded", "replica": settings.replica_id,
+         "active_version": snap.version if snap else None, "loaded_versions": S.versions.loaded},
+        status_code=200 if ok else 503,
+    )
+
+
+@app.get("/metrics")
+async def metrics():
+    xs = sorted(S.engine_ms)
+
+    def pct(p):
+        return round(xs[min(len(xs) - 1, int(p * len(xs)))], 3) if xs else None
+
+    return {"replica": settings.replica_id, **S.counters,
+            "engine_ms": {"p50": pct(0.5), "p95": pct(0.95), "p99": pct(0.99), "samples": len(xs)}}

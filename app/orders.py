@@ -1,0 +1,179 @@
+"""Redeeming a quote: where once-per-N-days offers are actually claimed.
+
+Quoting is read-only: it only CHECKS whether the customer already holds an
+active claim (so the shopper sees a realistic price). The claim itself is
+taken here, at order placement, inside one transaction:
+
+    INSERT ... ON CONFLICT (customer_id, rule_id) DO UPDATE ... WHERE <claim is free>
+
+Postgres takes a row lock on the (customer, offer) key. A concurrent order
+for the same customer on another replica blocks on that lock, then re-checks
+the WHERE against the committed row, sees an active claim, and updates
+nothing -> it lost. Exactly one wins; no global lock, no lost update.
+
+A loser is not an error: the order is re-priced under the SAME rule-set
+version with that offer blocked, and the trace says why.
+
+Abandoned orders: a claim starts as 'held' with hold_until = now + 15 min.
+If the order is never confirmed the hold simply lapses; the WHERE clause
+treats an expired hold as free. No background job is needed.
+"""
+from __future__ import annotations
+
+import uuid
+
+import asyncpg
+
+CLAIM_SQL = """
+INSERT INTO offer_claims AS oc (customer_id, rule_id, order_id, status, claimed_at, hold_until, window_days)
+VALUES ($1, $2, $3, 'held', now(), now() + make_interval(mins => $5), $4)
+ON CONFLICT (customer_id, rule_id) DO UPDATE
+   SET order_id = EXCLUDED.order_id, status = 'held', claimed_at = EXCLUDED.claimed_at,
+       hold_until = EXCLUDED.hold_until, window_days = EXCLUDED.window_days
+ WHERE oc.status = 'released'
+    OR (oc.status = 'held' AND oc.hold_until <= now())
+    OR (oc.status = 'confirmed' AND oc.claimed_at <= now() - make_interval(days => oc.window_days))
+RETURNING order_id
+"""
+
+ACTIVE_CLAIMS_SQL = """
+SELECT rule_id FROM offer_claims
+ WHERE customer_id = $1
+   AND ((status = 'held' AND hold_until > now())
+     OR (status = 'confirmed' AND claimed_at > now() - make_interval(days => window_days)))
+ ORDER BY rule_id
+"""
+
+
+async def active_claims(conn_or_pool, customer_id: str) -> list[str]:
+    rows = await conn_or_pool.fetch(ACTIVE_CLAIMS_SQL, customer_id)
+    return [r["rule_id"] for r in rows]
+
+
+def limited_applied(snapshot, result: dict) -> list[str]:
+    ids = [a["rule"] for a in result["trace"]["applied"]]
+    return sorted(i for i in ids if getattr(snapshot.rules[i], "limit", None) is not None)
+
+
+class _LostClaim(Exception):
+    """Raised inside the savepoint to undo this round's partial wins."""
+
+
+async def place_order(pool: asyncpg.Pool, quote_row, snapshot, reprice, hold_minutes: int) -> tuple[dict, bool]:
+    """Redeem a quote. Returns (order view, created?).
+
+    `reprice(blocked_offers) -> result` re-prices the quote's cart under the
+    quote's own version with extra offers blocked.
+    """
+    quote_id = quote_row["id"]
+    request = dict(quote_row["request"])
+    customer = (request.get("customer") or {}).get("id")
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # Serialise concurrent redemptions of the SAME quote (idempotency).
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", str(quote_id))
+            existing = await conn.fetchrow("SELECT * FROM orders WHERE quote_id = $1", quote_id)
+            if existing:
+                return _order_view(existing), False
+
+            order_id = uuid.uuid4()
+            result = quote_row["result"]
+            blocked = list(request.get("blocked_offers", []))
+            lost: list[str] = []
+            # Each round either wins every limited offer the current best price
+            # uses, or blocks at least one more offer, so it ends after at most
+            # (number of limited offers + 1) rounds.
+            while True:
+                want = limited_applied(snapshot, result)  # sorted -> fixed lock order, no deadlocks
+                round_lost: list[str] = []
+                try:
+                    async with conn.transaction():  # SAVEPOINT
+                        for rid in want:
+                            won = await conn.fetchval(
+                                CLAIM_SQL, customer, rid, order_id,
+                                snapshot.rules[rid].limit.once_per_days, hold_minutes,
+                            )
+                            if won != order_id:
+                                round_lost.append(rid)
+                        if round_lost:
+                            raise _LostClaim()
+                except _LostClaim:
+                    pass
+                for rid in want:
+                    outcome = "lost" if rid in round_lost else ("rolled_back" if round_lost else "won")
+                    await conn.execute(
+                        "INSERT INTO claim_log (customer_id, rule_id, order_id, outcome) VALUES ($1,$2,$3,$4)",
+                        customer, rid, order_id, outcome,
+                    )
+                if not round_lost:
+                    break
+                lost += round_lost
+                blocked = sorted(set(blocked) | set(round_lost))
+                result = reprice(blocked)
+
+            request["blocked_offers"] = blocked
+            row = await conn.fetchrow(
+                """INSERT INTO orders (id, quote_id, customer_id, status, version, request, result, total, lost_offers)
+                   VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8) RETURNING *""",
+                order_id, quote_id, customer, snapshot.version, request, result, result["total"], lost,
+            )
+            return _order_view(row), True
+
+
+async def confirm_order(pool: asyncpg.Pool, order_id: uuid.UUID, snapshot_for) -> tuple[int, dict]:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+            if order is None:
+                return 404, {"error": "order_not_found"}
+            if order["status"] == "confirmed":
+                return 200, _order_view(order)
+            if order["status"] != "pending":
+                return 409, {"error": f"order_is_{order['status']}"}
+            snapshot = await snapshot_for(order["version"])
+            want = limited_applied(snapshot, order["result"])
+            held = await conn.fetch(
+                "SELECT rule_id FROM offer_claims WHERE order_id = $1 AND status = 'held' FOR UPDATE", order_id
+            )
+            missing = sorted(set(want) - {r["rule_id"] for r in held})
+            if missing:
+                # Hold lapsed AND another order took the offer. Do not confirm
+                # a price the customer is no longer entitled to.
+                return 409, {"error": "offer_hold_lost", "offers": missing, "hint": "request a new quote"}
+            await conn.execute(
+                "UPDATE offer_claims SET status = 'confirmed', hold_until = NULL WHERE order_id = $1 AND status = 'held'",
+                order_id,
+            )
+            row = await conn.fetchrow(
+                "UPDATE orders SET status = 'confirmed', updated_at = now() WHERE id = $1 RETURNING *", order_id
+            )
+            return 200, _order_view(row)
+
+
+async def cancel_order(pool: asyncpg.Pool, order_id: uuid.UUID) -> tuple[int, dict]:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+            if order is None:
+                return 404, {"error": "order_not_found"}
+            if order["status"] == "cancelled":
+                return 200, _order_view(order)
+            await conn.execute(
+                "UPDATE offer_claims SET status = 'released', hold_until = NULL WHERE order_id = $1", order_id
+            )
+            row = await conn.fetchrow(
+                "UPDATE orders SET status = 'cancelled', updated_at = now() WHERE id = $1 RETURNING *", order_id
+            )
+            return 200, _order_view(row)
+
+
+def _order_view(row) -> dict:
+    return {
+        "order_id": str(row["id"]),
+        "quote_id": str(row["quote_id"]),
+        "status": row["status"],
+        "version": row["version"],
+        "total": row["total"],
+        "lost_offers": row["lost_offers"],
+        "result": row["result"],
+    }
