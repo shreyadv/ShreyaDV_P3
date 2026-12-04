@@ -73,7 +73,7 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit is used by at mo
 
 ## Measured results
 
-`docker compose run --rm -e RPS=200 -e SECONDS=30 harness` on an **Apple M4 MacBook Air** (Docker Desktop, 8 CPUs, 2 app replicas + Postgres + the load generator on the same machine):
+`docker compose run --rm -e RPS=200 -e SECONDS=30 harness` on an **Apple M4 MacBook Air** (Docker Desktop; 2 app replicas + Postgres + the load generator on the same machine):
 
 | Check | Result |
 |---|---|
@@ -87,7 +87,7 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit is used by at mo
 
 From the test suite (`pytest`, 107 tests): 600/600 random carts equal an independent brute-force solver, and a greedy-only mutant is caught. The same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output.
 
-`harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw. Both were under 8 ms here. On a 2-vCPU machine, the earlier development runs topped out around 100 rps: each quote costs about 13 ms of CPU there, against about 5 ms on the M4.
+`harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw. Both were under 8 ms here. On a 2-vCPU machine, the earlier development runs topped out around 100 rps: each quote cost about 13 ms of CPU there. On the M4 the median server-side request took about 5 ms.
 
 ## Known limits
 
