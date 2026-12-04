@@ -108,7 +108,7 @@ From the test suite (`pytest`, 132 tests):
 
 ## Known limits
 
-- **Search bounds.** The search is exact on 298 of 300 realistic carts. When a deterministic bound bites (node budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 1.5 s.
+- **Search bounds.** The search is exact on 298 of 300 realistic carts in a sweep; about 1% of carts in the load test hit a bound. When a deterministic bound bites (node budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 1.5 s.
 - **Stackable rules** are percent-only and cannot be grouped or capped, so their effect stays exactly computable per unit.
 - **Approvals.** `X-Author` is self-declared. The four-eyes check stops accidents, not a determined insider holding the admin key; a real identity provider would close that.
 - **Activation timing.** Activation is pushed by LISTEN/NOTIFY, with a 250 ms poll as backup. It relies on replica clocks agreeing to within about a second (NTP in production). A replica that misses both keeps serving the previous version briefly, and never mixes versions.
