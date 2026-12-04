@@ -282,7 +282,7 @@ def price_cart(
         if g and g in group_winner:
             rejected[r.id] = f"exclusive_with:{group_winner[g]}"
         elif not r.is_order_level and not any(
-            options_for(s, full_counts, tuple(prices), max_scan=50, max_branch=1)[0] for s in srules_all if s.id == r.id
+            options_for(s, full_counts, tuple(prices))[0] for s in srules_all if s.id == r.id
         ):
             rejected[r.id] = "not_applicable_to_cart"
         else:
@@ -344,7 +344,10 @@ def price_cart(
                 # exact=False if the node budget or the per-step option cap cut
                 # the search short: the answer is then the best found, which
                 # is never worse than greedy (greedy seeds the search).
-                "exact": not res.exhausted and res.stats["truncated_option_steps"] == 0
+                # Every bound or fallback in the search must show up here.
+                "exact": not res.exhausted
+                and res.stats["truncated_option_steps"] == 0
+                and res.stats["fill_group_fallbacks"] == 0
                 and all_combos <= MAX_ORDER_COMBOS,
                 "order_layer_combinations": all_combos,
                 "budget_exhausted": res.exhausted,

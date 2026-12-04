@@ -50,7 +50,7 @@
   - Transposition table: the same state reached with less saving is pruned.
   - Independent components: rules that share no unit class and no group are solved separately (a 30-line cart becomes 10–20 tiny problems).
   - Greedy seeds the incumbent, so the result is never worse than greedy.
-- **Cost and latency.** Bounds are a node budget (3,000) and a cap per step (1,000 combinations scanned, 24 branches kept). They are deterministic counts, not timeouts, so a truncated search still gives the same answer on every machine. The trace says `exact=false` when a bound bites. Measured on 300 realistic carts (500 rules, 30 lines): engine p95 ≈ 10 ms, exact on 300/300. A deliberately dense cart (90 overlapping rules, 60 units) takes about 1.5 s and is flagged inexact.
+- **Cost and latency.** Bounds are a node budget (3,000) and a cap per step (1,000 combinations scanned, 24 branches kept). They are deterministic counts, not timeouts, so a truncated search still gives the same answer on every machine. The trace says `exact=false` whenever any bound or fallback bites: the node budget, the per-step caps, the order-layer combination cap, or the fill-group fallback (more than 256 conflicting group combinations at a leaf). Each has a test. Measured on 300 realistic carts (500 rules, 30 lines): engine p95 ≈ 10 ms, exact on 300/300. A deliberately dense cart (90 overlapping rules, 60 units) takes about 1.5 s and is flagged inexact.
 - **Determinism and tie-break.** Fixed rule order (priority desc, then id asc), fixed option order, and the incumbent is replaced only on a strict improvement. Nothing iterates a `set`, because hash seeds differ between replica processes (this is tested).
 - **Proof of correctness.** Hypothesis generates 600 random rule sets and carts, compared against an independent brute-force solver. A mutation test (greedy only) is caught. The 40-cart golden pack is hand-computed, 10 of its carts are ones where greedy is wrong, and 39 of the 40 are also checked against brute force.
 
@@ -65,9 +65,13 @@
 | 30-day limit | `INSERT … ON CONFLICT (customer, offer) DO UPDATE … WHERE claim is free RETURNING` | Postgres row lock: the second transaction waits, re-checks the WHERE against the committed row, and loses. Exactly one winner, no global lock |
 | Lost claim | Same transaction re-prices under the quote's version with that offer blocked; trace gives the reason | The customer still gets an order, at an honest price |
 | Abandoned order | Claim starts `held` with `hold_until = now + 15 min`; an expired hold counts as free | No sweeper job; confirming after someone else took the lapsed claim returns 409 |
+| Late confirm | "Lazy expiry": if the hold lapsed but nobody else took the offer, the row is still this order's, so confirming is allowed | The limit still holds; the customer is not refused for nothing. A strict "price valid for 15 min" rule would be a separate price-validity check |
+| Cancel | Only pending orders; releases only `held` claims. Confirmed orders return 409 | Confirm → cancel → reuse the offer is impossible; reversing a confirmed order is a returns concern |
 | Order idempotency | `orders.quote_id UNIQUE` plus an advisory lock per quote | Concurrent retries return the same order |
 
 **Exact spread** (`spread.py`): floor each line's proportional share, then hand out the leftover paise by largest remainder, with ties to the last line. Property tests check that the sum is exact, each share is between 0 and the line amount, each share is within 1 paisa of the exact proportion, and the result is deterministic. 1000 across three lines gives 333/333/334, so returning the 334 line refunds 666.
+
+**Deal savings are spread too.** A buy-X-get-Y or bundle saving is spread across every unit in the deal by price, not put only on the "free" unit. Otherwise a customer could buy 2 shirts, get a cap free, return both shirts for a full refund and keep the cap. With the spread, a return gives back that unit's share of the deal. Line totals still sum exactly.
 
 ## 6. Failure modes
 
@@ -83,4 +87,4 @@
 
 ## 7. Left out on purpose
 
-Stackable item-level promotions and net-subtotal thresholds (both break the two-layer split and need a knapsack-aware search). Authentication and an approval workflow for publishing. Date windows on rules (versions with `activate_at` cover scheduling). A returns endpoint (line allocations already carry what it needs). Push-based activation (polling plus a delay is simpler and bounded). Distributed tracing.
+Stackable item-level promotions and net-subtotal thresholds (both break the two-layer split and need a knapsack-aware search). Authentication and an approval workflow for publishing. Date windows on rules (versions with `activate_at` cover scheduling). A returns endpoint, including reversal of confirmed orders and their offer claims (line allocations already carry what it needs). Push-based activation (polling plus a delay is simpler and bounded). Distributed tracing.

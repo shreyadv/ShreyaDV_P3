@@ -47,8 +47,9 @@ Search: depth-first branch-and-bound
   optimal it wins (greedy breaks its own ties by priority desc, rule id asc);
   otherwise the first optimal plan in canonical depth-first order wins.
 * Bounds, not timeouts: a NODE budget per cart and a cap on branches per step
-  (MAX_SCAN / MAX_BRANCH). Both are deterministic, so even a truncated search
-  gives the same answer on every machine. When either bound bites, the trace
+  (MAX_SCAN / MAX_BRANCH), plus a cap on conflicting fill-rule groups at a
+  leaf (MAX_FILL_GROUP_COMBOS). All are deterministic, so even a truncated search
+  gives the same answer on every machine. When any bound bites, the trace
   says exact=false. Realistic carts finish well inside both bounds.
 """
 from __future__ import annotations
@@ -243,6 +244,7 @@ class _Solver:
         self.pruned_bound = 0
         self.pruned_tt = 0
         self.truncated_steps = 0
+        self.fill_fallbacks = 0
         self.exhausted = False
         self.best = -1
         self.best_plan: list = []
@@ -284,7 +286,8 @@ class _Solver:
             combos *= len(c)
         if combos > MAX_FILL_GROUP_COMBOS:
             # Too many conflicting fill groups: pick per group independently.
-            # (Documented limit; never hit by realistic rule sets.)
+            # Not guaranteed optimal, so it is counted and reported (exact=false).
+            self.fill_fallbacks += 1
             pick = []
             for opts in choices:
                 pick.append(max(opts, key=lambda r: sum(counts[c] * r.unit_saving[c] for c in range(self.n))))
@@ -461,7 +464,7 @@ def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict |
     only in which rules are excluded (the order-layer enumeration)."""
     out = SearchResult(saving=0, applications=[], fill=[], stats={"components": 0,
                        "pruned_by_bound": 0, "pruned_by_transposition": 0,
-                       "truncated_option_steps": 0})
+                       "truncated_option_steps": 0, "fill_group_fallbacks": 0})
     remaining = budget
     for comp in components(rules):
         crules = [rules[i] for i in comp]
@@ -482,10 +485,10 @@ def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict |
                 left, assign = s.best_fill
                 fill = [(a[0], cls[c], left[c], a[1]) for c, a in enumerate(assign) if a is not None and left[c] > 0]
             hit = (s.best, greedy, apps, fill, s.nodes, s.exhausted,
-                   s.pruned_bound, s.pruned_tt, s.truncated_steps)
+                   s.pruned_bound, s.pruned_tt, s.truncated_steps, s.fill_fallbacks)
             if cache is not None:
                 cache[key] = hit
-        best, greedy, apps, fill, nodes, exhausted, pb, ptt, cut = hit
+        best, greedy, apps, fill, nodes, exhausted, pb, ptt, cut, ffb = hit
         remaining -= nodes
         out.saving += best
         out.greedy_saving += greedy
@@ -495,6 +498,7 @@ def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict |
         out.stats["pruned_by_bound"] += pb
         out.stats["pruned_by_transposition"] += ptt
         out.stats["truncated_option_steps"] += cut
+        out.stats["fill_group_fallbacks"] += ffb
         out.applications.extend(apps)
         out.fill.extend(fill)
     return out

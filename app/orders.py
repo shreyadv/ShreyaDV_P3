@@ -158,8 +158,15 @@ async def cancel_order(pool: asyncpg.Pool, order_id: uuid.UUID) -> tuple[int, di
                 return 404, {"error": "order_not_found"}
             if order["status"] == "cancelled":
                 return 200, _order_view(order)
+            if order["status"] == "confirmed":
+                # A confirmed order has consumed its offers. Undoing it is a
+                # return/refund, which must decide what to give back; simply
+                # releasing the claim would let a customer confirm, cancel and
+                # use a once-per-30-days offer again. Out of scope here.
+                return 409, {"error": "order_confirmed", "hint": "confirmed orders are reversed through a returns flow"}
             await conn.execute(
-                "UPDATE offer_claims SET status = 'released', hold_until = NULL WHERE order_id = $1", order_id
+                "UPDATE offer_claims SET status = 'released', hold_until = NULL WHERE order_id = $1 AND status = 'held'",
+                order_id,
             )
             row = await conn.fetchrow(
                 "UPDATE orders SET status = 'cancelled', updated_at = now() WHERE id = $1 RETURNING *", order_id

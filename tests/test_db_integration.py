@@ -133,6 +133,18 @@ async def test_cancel_releases_claim(pools):
     assert o2["lost_offers"] == [] and o2["total"] == 250
 
 
+async def test_confirmed_order_cannot_be_cancelled_to_reuse_the_offer(pools):
+    a, _, snap = pools
+    o1, _ = await place(a, snap, await make_quote(a, snap, "no-reuse"))
+    assert (await orders.confirm_order(a, uuid.UUID(o1["order_id"]), _snap(snap)))[0] == 200
+    code, body = await orders.cancel_order(a, uuid.UUID(o1["order_id"]))
+    assert code == 409 and body["error"] == "order_confirmed"
+    claim = await a.fetchrow("SELECT status FROM offer_claims WHERE customer_id = 'no-reuse'")
+    assert claim["status"] == "confirmed"
+    o2, _ = await place(a, snap, await make_quote(a, snap, "no-reuse"))
+    assert o2["total"] == 360  # still blocked for 30 days
+
+
 async def test_window_expires_after_30_days(pools):
     a, _, snap = pools
     o1, _ = await place(a, snap, await make_quote(a, snap, "window"))

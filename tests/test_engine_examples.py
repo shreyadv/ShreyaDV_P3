@@ -152,3 +152,25 @@ def test_same_output_across_processes_with_different_hash_seeds():
         outs.add(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True).stdout)
     assert len(outs) == 1
     assert json.loads(outs.pop())  # non-empty
+
+
+def test_fill_group_fallback_is_reported_as_inexact():
+    """9 exclusivity groups x 2 competing per-unit rules = 512 combinations,
+    above MAX_FILL_GROUP_COMBOS: the leaf falls back to choosing per group,
+    which is not guaranteed optimal, so the result must say exact=false."""
+    rules = []
+    for g in range(9):
+        for k, p in enumerate((10 + g, 20 + g)):
+            rules.append({"id": f"g{g}r{k}", "kind": "percent_off", "target": {"skus": ["x"]},
+                          "percent": p, "exclusivity_group": f"G{g}"})
+    res = run(rules, [L("1", "x", 1000, 2)])
+    s = res["trace"]["search"]
+    assert s["fill_group_fallbacks"] >= 1
+    assert s["exact"] is False
+    assert s["item_saving"] >= s["greedy_item_saving"]  # never worse than greedy
+
+
+def test_realistic_cart_reports_exact():
+    res = run([X, Y], SHIRTS_CAP)
+    s = res["trace"]["search"]
+    assert s["exact"] is True and s["fill_group_fallbacks"] == 0

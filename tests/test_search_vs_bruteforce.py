@@ -82,3 +82,20 @@ def test_never_worse_than_greedy(rules, raw):
     snap = compile_ruleset(1, parse_ruleset(rules))
     s = price_cart(snap, [CartLine(**l) for l in lines], PricingContext())["trace"]["search"]
     assert s["item_saving"] >= s["greedy_item_saving"]
+
+
+@settings(max_examples=300, deadline=None)
+@given(rulesets, carts, st.data())
+def test_rule_order_in_json_does_not_change_the_outcome(rules, raw, data):
+    """Tie-breaking must depend only on priority and rule id, never on where a
+    rule sits in the published JSON (or on set/dict iteration order)."""
+    lines = to_lines(raw)
+    shuffled = {"rules": data.draw(st.permutations(rules["rules"]))}
+
+    def price(rs):
+        snap = compile_ruleset(1, parse_ruleset(rs))
+        res = price_cart(snap, [CartLine(**l) for l in lines], PricingContext())
+        res.pop("ruleset_checksum")  # differs legitimately: the document differs
+        return res
+
+    assert price(shuffled) == price(rules)

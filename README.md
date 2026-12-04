@@ -11,7 +11,7 @@ The design, its trade-offs and failure modes are in **[DESIGN.md](DESIGN.md)**.
 ```bash
 docker compose up --build -d          # postgres + 2 app replicas (:8001, :8002) + nginx (:8080)
 docker compose run --rm harness       # golden pack, 200-way race, load test, invariant checker
-docker compose run --rm harness pytest -q          # 107 tests (unit, property, Postgres concurrency)
+docker compose run --rm harness pytest -q          # 111 tests (unit, property, Postgres concurrency)
 docker compose down -v
 ```
 
@@ -51,7 +51,7 @@ curl -s localhost:8080/quotes/<quote_id>/replay       # -> "match": true
 | POST | `/quotes` | Price a cart: `{lines:[{line_id,sku,category,unit_price,qty}], customer?:{id,visit_number}}` |
 | GET | `/quotes/{id}`, `/quotes/{id}/replay` | Stored quote / reprice under its own version and compare |
 | POST | `/orders` | Redeem a quote: claims once-per-N-days offers atomically, re-prices if one was lost. Idempotent per quote. |
-| POST | `/orders/{id}/confirm`, `/cancel` | Make claims permanent / release them |
+| POST | `/orders/{id}/confirm`, `/cancel` | Make claims permanent / release them. Only a **pending** order can be cancelled; a confirmed one returns 409 (reversal belongs to a returns flow). |
 | POST | `/simulate` | What past quotes (default: last 7 days) would cost under a **draft** rule set |
 | GET | `/health`, `/metrics` | Liveness; engine and request latency percentiles (per worker) |
 
@@ -85,7 +85,7 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit is used by at mo
 | Offline checker (reads the DB directly) | 6,242 quotes and 202 orders consistent; 300 offline replays identical |
 | Search exactness under load | 22 of 6,000 quotes (0.4%) hit a search bound (`exact: false`); each is still never worse than greedy |
 
-From the test suite (`pytest`, 107 tests): 600/600 random carts equal an independent brute-force solver, and a greedy-only mutant is caught. The same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output.
+From the test suite (`pytest`, 111 tests): 600/600 random carts equal an independent brute-force solver, and a greedy-only mutant is caught. The same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output, and shuffling the rule order in the JSON never changes a price or trace (300 random cases).
 
 `harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw. Both were under 8 ms here. On a 2-vCPU machine, the earlier development runs topped out around 100 rps: each quote cost about 13 ms of CPU there. On the M4 the median server-side request took about 5 ms.
 
