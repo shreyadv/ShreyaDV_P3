@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS orders (
     id           UUID         PRIMARY KEY,
     quote_id     UUID         NOT NULL UNIQUE REFERENCES quotes(id),
     customer_id  TEXT,
-    status       TEXT         NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled')),
+    status       TEXT         NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled', 'returned')),
     version      INT          NOT NULL,
     request      JSONB        NOT NULL,
     result       JSONB        NOT NULL,
@@ -58,4 +58,16 @@ CREATE TABLE IF NOT EXISTS orders (
     lost_offers  JSONB        NOT NULL DEFAULT '[]',
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- Returns of confirmed orders. Refunds come from the order's stored line
+-- allocations, so they are exact and can never exceed what was paid.
+CREATE TABLE IF NOT EXISTS order_returns (
+    id               UUID         PRIMARY KEY,
+    order_id         UUID         NOT NULL REFERENCES orders(id),
+    idempotency_key  TEXT         NOT NULL,
+    lines            JSONB        NOT NULL,   -- [{"line_id", "qty", "refund"}]
+    refund           BIGINT       NOT NULL,
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    UNIQUE (order_id, idempotency_key)
 );

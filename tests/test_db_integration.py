@@ -54,10 +54,10 @@ async def pools():
     await admin.close()
 
 
-async def make_quote(pool, snap, customer):
-    request = {"customer": {"id": customer}, "lines": LINES,
+async def make_quote(pool, snap, customer, lines=LINES):
+    request = {"customer": {"id": customer}, "lines": lines,
                "blocked_offers": await orders.active_claims(pool, customer)}
-    result = price_cart(snap, [CartLine(**l) for l in LINES], PricingContext(customer, None, tuple(request["blocked_offers"])))
+    result = price_cart(snap, [CartLine(**l) for l in lines], PricingContext(customer, None, tuple(request["blocked_offers"])))
     qid = uuid.uuid4()
     await pool.execute("INSERT INTO quotes (id, version, request, result, total) VALUES ($1, 1, $2, $3, $4)",
                        qid, request, result, result["total"])
@@ -178,3 +178,58 @@ def _snap(snap):
     async def get(_version):
         return snap
     return get
+
+
+THREE_LATTES = [{"line_id": "l1", "sku": "latte", "category": "coffee", "unit_price": 400, "qty": 3}]
+
+
+async def confirmed_order(a, snap, customer, lines=THREE_LATTES):
+    o, _ = await place(a, snap, await make_quote(a, snap, customer, lines))
+    assert (await orders.confirm_order(a, uuid.UUID(o["order_id"]), _snap(snap)))[0] == 200
+    return uuid.UUID(o["order_id"]), o
+
+
+async def test_partial_then_full_return_refunds_exactly_what_was_paid(pools):
+    a, _, snap = pools
+    oid, o = await confirmed_order(a, snap, "ret-full")
+    assert o["total"] == 1200 - 150 - 40 - 40  # ONCE on one unit, 10% on the other two -> 970
+    code, r1 = await orders.return_items(a, oid, [{"line_id": "l1", "qty": 1}], "k1")
+    assert code == 201 and r1["refund"] == 323 and r1["order_status"] == "confirmed"
+    # partial return: the offer was used, so the claim stays
+    assert await a.fetchval("SELECT status FROM offer_claims WHERE customer_id = 'ret-full'") == "confirmed"
+    code, r2 = await orders.return_items(a, oid, [{"line_id": "l1", "qty": 2}], "k2")
+    assert code == 201 and r2["refund"] == 647 and r2["order_status"] == "returned"
+    assert r1["refund"] + r2["refund"] == o["total"]  # never more, never less than paid
+    # everything came back, so the once-per-30-days offer is given back too
+    assert await a.fetchval("SELECT status FROM offer_claims WHERE customer_id = 'ret-full'") == "released"
+    o2, _ = await place(a, snap, await make_quote(a, snap, "ret-full"))
+    assert o2["total"] == 250
+
+
+async def test_return_is_idempotent_and_bounded(pools):
+    a, _, snap = pools
+    oid, _ = await confirmed_order(a, snap, "ret-idem")
+    first = await orders.return_items(a, oid, [{"line_id": "l1", "qty": 2}], "same-key")
+    again = await orders.return_items(a, oid, [{"line_id": "l1", "qty": 2}], "same-key")
+    assert first[0] == 201 and again[0] == 200 and first[1]["return_id"] == again[1]["return_id"]
+    code, body = await orders.return_items(a, oid, [{"line_id": "l1", "qty": 2}], "other-key")
+    assert code == 422 and body["returnable"] == 1
+    code, body = await orders.return_items(a, oid, [{"line_id": "nope", "qty": 1}], "k3")
+    assert code == 422
+
+
+async def test_only_confirmed_orders_can_be_returned(pools):
+    a, _, snap = pools
+    o, _ = await place(a, snap, await make_quote(a, snap, "ret-pending", THREE_LATTES))
+    code, body = await orders.return_items(a, uuid.UUID(o["order_id"]), [{"line_id": "l1", "qty": 1}], "k")
+    assert code == 409
+
+
+async def test_concurrent_returns_never_over_refund(pools):
+    a, b, snap = pools
+    oid, o = await confirmed_order(a, snap, "ret-race")
+    results = await asyncio.gather(*[
+        orders.return_items(a if i % 2 else b, oid, [{"line_id": "l1", "qty": 1}], f"race-{i}") for i in range(10)
+    ])
+    ok = [r for code, r in results if code == 201]
+    assert len(ok) == 3 and sum(r["refund"] for r in ok) == o["total"]

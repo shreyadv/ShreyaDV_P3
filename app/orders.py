@@ -184,3 +184,79 @@ def _order_view(row) -> dict:
         "lost_offers": row["lost_offers"],
         "result": row["result"],
     }
+
+
+# ---------------------------------------------------------------- returns
+def unit_refunds(line: dict) -> list[int]:
+    """What each unit of a line is worth back: the line's net spread exactly
+    over its units (largest remainder, ties to the last unit). Summing every
+    unit gives back exactly the line's net, so repeated partial returns can
+    never refund more, or less, than was paid."""
+    from .pricing.spread import spread
+
+    return spread(line["net"], [1] * line["qty"])
+
+
+async def return_items(pool: asyncpg.Pool, order_id: uuid.UUID, items: list[dict], key: str) -> tuple[int, dict]:
+    """Return units of a CONFIRMED order. Partial returns refund each unit's
+    share; returning everything also gives back any once-per-N-days offer the
+    order used (the customer no longer has the benefit). Idempotent per key."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            order = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+            if order is None:
+                return 404, {"error": "order_not_found"}
+            done = await conn.fetchrow(
+                "SELECT * FROM order_returns WHERE order_id = $1 AND idempotency_key = $2", order_id, key
+            )
+            if done is not None:
+                return 200, _return_view(done, order["status"])
+            if order["status"] != "confirmed":
+                return 409, {"error": f"order_is_{order['status']}", "hint": "only confirmed orders can be returned"}
+
+            lines = {l["line_id"]: l for l in order["result"]["lines"]}
+            already: dict[str, int] = {}
+            for r in await conn.fetch("SELECT lines FROM order_returns WHERE order_id = $1", order_id):
+                for l in r["lines"]:
+                    already[l["line_id"]] = already.get(l["line_id"], 0) + l["qty"]
+
+            out, refund = [], 0
+            seen = set()
+            for it in items:
+                lid, qty = it["line_id"], it["qty"]
+                if lid not in lines or lid in seen:
+                    return 422, {"error": "unknown_or_repeated_line", "line_id": lid}
+                seen.add(lid)
+                left = lines[lid]["qty"] - already.get(lid, 0)
+                if not 1 <= qty <= left:
+                    return 422, {"error": "qty_exceeds_returnable", "line_id": lid, "returnable": left}
+                shares = unit_refunds(lines[lid])
+                start = already.get(lid, 0)
+                amount = sum(shares[start:start + qty])
+                out.append({"line_id": lid, "qty": qty, "refund": amount})
+                refund += amount
+                already[lid] = start + qty
+
+            row = await conn.fetchrow(
+                """INSERT INTO order_returns (id, order_id, idempotency_key, lines, refund)
+                   VALUES ($1, $2, $3, $4, $5) RETURNING *""",
+                uuid.uuid4(), order_id, key, out, refund,
+            )
+            status = "confirmed"
+            if all(already.get(lid, 0) == l["qty"] for lid, l in lines.items()):
+                status = "returned"
+                await conn.execute(
+                    "UPDATE offer_claims SET status = 'released', hold_until = NULL WHERE order_id = $1", order_id
+                )
+                await conn.execute("UPDATE orders SET status = 'returned', updated_at = now() WHERE id = $1", order_id)
+            return 201, _return_view(row, status)
+
+
+def _return_view(row, order_status: str) -> dict:
+    return {
+        "return_id": str(row["id"]),
+        "order_id": str(row["order_id"]),
+        "lines": row["lines"],
+        "refund": row["refund"],
+        "order_status": order_status,
+    }

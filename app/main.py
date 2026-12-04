@@ -67,6 +67,17 @@ class OrderIn(BaseModel):
     quote_id: uuid.UUID
 
 
+class ReturnLineIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    line_id: str
+    qty: int = Field(ge=1, le=1000)
+
+
+class ReturnIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lines: list[ReturnLineIn] = Field(min_length=1, max_length=200)
+
+
 class SimulateIn(BaseModel):
     rules: list[dict]
     since: datetime | None = None
@@ -302,6 +313,16 @@ async def confirm(order_id: uuid.UUID):
 async def cancel(order_id: uuid.UUID):
     code, body = await orders_mod.cancel_order(S.pool, order_id)
     return JSONResponse(body, status_code=code)
+
+
+@app.post("/orders/{order_id}/returns")
+async def create_return(order_id: uuid.UUID, body: ReturnIn, idempotency_key: str = Header(...)):
+    """Return units of a confirmed order; refund = each unit's exact share of
+    its line's net. Requires an Idempotency-Key header (retries are safe)."""
+    code, out = await orders_mod.return_items(
+        S.pool, order_id, [l.model_dump() for l in body.lines], idempotency_key
+    )
+    return JSONResponse(out, status_code=code)
 
 
 # ------------------------------------------------------------------ simulation (level 3)
