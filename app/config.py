@@ -15,7 +15,7 @@ class Settings:
     # How long a pending order holds a once-per-N-days offer before it lapses.
     order_hold_minutes: int = int(os.getenv("ORDER_HOLD_MINUTES", "15"))
     # Deterministic safety limit for the best-price search.
-    node_budget: int = int(os.getenv("NODE_BUDGET", "20000"))
+    node_budget: int = int(os.getenv("NODE_BUDGET", "3000"))
     pool_size: int = int(os.getenv("DB_POOL_SIZE", "10"))
 
 

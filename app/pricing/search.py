@@ -48,6 +48,9 @@ from dataclasses import dataclass, field
 
 UNIT, BXGY, BUNDLE = "unit", "bxgy", "bundle"
 MAX_FILL_GROUP_COMBOS = 256
+# Search bounds (deterministic, so a truncated answer is still reproducible):
+MAX_SCAN = 400  # unit-class combinations examined per (rule, state)
+MAX_BRANCH = 12  # best options kept as branches per (rule, state)
 
 
 @dataclass(frozen=True)
@@ -126,40 +129,71 @@ def _bxgy_saving(rule: SRule, classes: tuple[int, ...], prices: tuple[int, ...])
     return sum(free)
 
 
-def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...]) -> list[Option]:
-    """All distinct ways to apply ONE application of `rule`, best saving first."""
+def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...],
+                max_scan: int = MAX_SCAN, max_branch: int = MAX_BRANCH) -> tuple[list[Option], bool]:
+    """Distinct ways to apply ONE application of `rule`, best saving first.
+
+    Returns (options, truncated). Enumeration visits expensive classes first
+    and stops after `max_scan` combinations; only the `max_branch` best are
+    kept. `truncated` is True when either bound cut something off, and is
+    surfaced in the trace. For realistic carts neither bound binds."""
     n = len(counts)
     avail = list(counts)
     found: dict[tuple[int, ...], int] = {}
+    scanned = 0
+    truncated = False
+    by_price = sorted(range(n), key=lambda c: (-prices[c], c))
     if rule.kind == UNIT:
         for c in range(n):
             if counts[c] and rule.unit_saving[c] > 0:
                 found[(c,)] = rule.unit_saving[c]
     elif rule.kind == BXGY:
-        elig = [c for c in range(n) if counts[c] and (rule.buy_ok[c] or rule.get_ok[c])]
+        elig = [c for c in by_price if counts[c] and (rule.buy_ok[c] or rule.get_ok[c])]
         for ms in _multisets(elig, rule.x + rule.y, avail):
+            scanned += 1
+            if scanned > max_scan:
+                truncated = True
+                break
             s = _bxgy_saving(rule, ms, prices)
             if s:
-                found[ms] = s
+                found[tuple(sorted(ms))] = s
     elif rule.kind == BUNDLE:
 
-        def rec(k: int, chosen: list[int]):
+        def rec(k: int, chosen: list[int]) -> bool:
+            nonlocal scanned, truncated
             if k == len(rule.comp_qty):
+                scanned += 1
+                if scanned > max_scan:
+                    truncated = True
+                    return False
                 key = tuple(sorted(chosen))
                 saving = sum(prices[c] for c in key) - rule.bundle_price
                 if saving > 0:
                     found[key] = saving
-                return
-            elig = [c for c in range(n) if rule.comp_ok[k][c] and avail[c] > 0]
+                return True
+            elig = [c for c in by_price if rule.comp_ok[k][c] and avail[c] > 0]
             for ms in _multisets(elig, rule.comp_qty[k], avail):
                 for c in ms:
                     avail[c] -= 1
-                rec(k + 1, chosen + list(ms))
+                ok = rec(k + 1, chosen + list(ms))
                 for c in ms:
                     avail[c] += 1
+                if not ok:
+                    return False
+            return True
 
         rec(0, [])
-    return [Option(k, v) for k, v in sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))]
+    opts = [Option(k, v) for k, v in sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if len(opts) > max_branch:
+        opts, truncated = opts[:max_branch], True
+    return opts, truncated
+
+
+def _feasible(opt: Option, counts) -> bool:
+    need: dict[int, int] = {}
+    for c in opt.consumption:
+        need[c] = need.get(c, 0) + 1
+    return all(counts[c] >= k for c, k in need.items())
 
 
 # ---------------------------------------------------------------- bounds
@@ -190,12 +224,15 @@ class _Solver:
         self.prices = tuple(prices)
         self.counts0 = tuple(counts)
         self.n = len(prices)
+        self.ordered = list(rules)  # canonical order (caller sorts)
+        self.rule_classes = [_classes_of(r) for r in self.ordered]
         self.complex = [r for r in rules if not r.is_fill]
         self.fill = [r for r in rules if r.is_fill]
         self.budget = budget
         self.nodes = 0
         self.pruned_bound = 0
         self.pruned_tt = 0
+        self.truncated_steps = 0
         self.exhausted = False
         self.best = -1
         self.best_plan: list = []
@@ -270,7 +307,8 @@ class _Solver:
         key = (i, counts)
         hit = self.opt_cache.get(key)
         if hit is None:
-            hit = options_for(self.complex[i], counts, self.prices)
+            hit, cut = options_for(self.complex[i], counts, self.prices)
+            self.truncated_steps += cut
             self.opt_cache[key] = hit
         return hit
 
@@ -315,28 +353,40 @@ class _Solver:
         self.dfs(i + 1, counts, locks, 0, acc)
 
     def greedy(self) -> tuple[int, list]:
-        """Baseline: repeatedly take the single biggest saving available.
-        Used for reporting (harness compares against it) and as the fallback
-        plan if the node budget runs out before any better plan is found."""
+        """Baseline: repeatedly take the single biggest saving available
+        (ties -> canonical rule order). Seeds the incumbent so bound pruning
+        works from the first node, and is the fallback if the budget runs out.
+        Incremental: a rule's best option is recomputed only when one of the
+        classes it can use was consumed."""
         counts = list(self.counts0)
         plan: list = []
         locks: dict[str, str] = {}
         used: dict[str, int] = {}
         total = 0
-        rules = self.complex + self.fill
+        rules = self.ordered
+        top: dict[int, Option | None] = {}
+        dirty = set(range(len(rules)))
         while True:
+            for k in sorted(dirty):
+                opts, cut = options_for(rules[k], tuple(counts), self.prices)
+                self.truncated_steps += cut
+                top[k] = opts[0] if opts else None
+            dirty = set()
             best = None
-            for r in rules:
+            for k, r in enumerate(rules):
+                opt = top.get(k)
+                if opt is None:
+                    continue
                 if r.group is not None and locks.get(r.group, r.id) != r.id:
                     continue
                 if r.max_apps is not None and used.get(r.id, 0) >= r.max_apps:
                     continue
-                opts = options_for(r, tuple(counts), self.prices)
-                if opts and (best is None or opts[0].saving > best[1].saving):
-                    best = (r, opts[0])
+                if best is None or opt.saving > best[1].saving:
+                    best = (k, opt)
             if best is None:
                 return total, plan
-            r, opt = best
+            k, opt = best
+            r = rules[k]
             for c in opt.consumption:
                 counts[c] -= 1
             used[r.id] = used.get(r.id, 0) + 1
@@ -344,26 +394,97 @@ class _Solver:
                 locks[r.group] = r.id
             total += opt.saving
             plan.append((r.id, opt.consumption, opt.saving))
+            # Options only disappear as counts fall, so a rule's cached best
+            # option stays its best while it is still feasible.
+            dirty = {j for j, o in top.items() if o is not None and not _feasible(o, counts)}
 
 
-def solve(prices, counts, rules: list[SRule], budget: int = 20_000) -> SearchResult:
-    s = _Solver(prices, counts, rules, budget)
-    greedy, greedy_plan = s.greedy()
-    s.dfs(0, s.counts0, (), 0, 0)
-    fill: list[tuple[str, int, int, int]] = []
-    if s.best < greedy:  # only possible when the budget was exhausted
-        s.best, s.best_plan, s.best_fill = greedy, greedy_plan, ()
-    if s.best_fill:
-        left, assign = s.best_fill
-        for c, a in enumerate(assign):
-            if a is not None and left[c] > 0:
-                fill.append((a[0], c, left[c], a[1]))
-    return SearchResult(
-        saving=max(s.best, 0),
-        applications=s.best_plan,
-        fill=fill,
-        nodes=s.nodes,
-        exhausted=s.exhausted,
-        greedy_saving=greedy,
-        stats={"pruned_by_bound": s.pruned_bound, "pruned_by_transposition": s.pruned_tt},
-    )
+def _classes_of(rule: SRule) -> frozenset[int]:
+    if rule.kind == UNIT:
+        return frozenset(c for c, v in enumerate(rule.unit_saving) if v > 0)
+    if rule.kind == BXGY:
+        return frozenset(c for c in range(len(rule.buy_ok)) if rule.buy_ok[c] or rule.get_ok[c])
+    return frozenset(c for ok in rule.comp_ok for c, v in enumerate(ok) if v)
+
+
+def _restrict(rule: SRule, idx: list[int]) -> SRule:
+    pick = lambda t: tuple(t[i] for i in idx)  # noqa: E731
+    from dataclasses import replace
+
+    if rule.kind == UNIT:
+        return replace(rule, unit_saving=pick(rule.unit_saving))
+    if rule.kind == BXGY:
+        return replace(rule, buy_ok=pick(rule.buy_ok), get_ok=pick(rule.get_ok))
+    return replace(rule, comp_ok=tuple(pick(ok) for ok in rule.comp_ok))
+
+
+def components(rules: list[SRule]) -> list[list[int]]:
+    """Split rules into independent groups: two rules interact only if they
+    can use a common unit class or share an exclusivity group. Each component
+    is solved on its own and the savings add up exactly."""
+    parent = list(range(len(rules)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    owner: dict = {}
+    for i, r in enumerate(rules):
+        keys = [("c", c) for c in _classes_of(r)] + ([("g", r.group)] if r.group else [])
+        for k in keys:
+            if k in owner:
+                parent[find(i)] = find(owner[k])
+            else:
+                owner[k] = i
+    comps: dict[int, list[int]] = {}
+    for i in range(len(rules)):
+        comps.setdefault(find(i), []).append(i)
+    return sorted(comps.values(), key=lambda g: g[0])
+
+
+def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict | None = None) -> SearchResult:
+    """`rules` must already be in canonical order. The node budget is shared
+    across components in a fixed order, so the result is deterministic.
+    `cache` (optional) memoises component results across calls that differ
+    only in which rules are excluded (the order-layer enumeration)."""
+    out = SearchResult(saving=0, applications=[], fill=[], stats={"components": 0,
+                       "pruned_by_bound": 0, "pruned_by_transposition": 0,
+                       "truncated_option_steps": 0})
+    remaining = budget
+    for comp in components(rules):
+        crules = [rules[i] for i in comp]
+        key = tuple(r.id for r in crules)
+        hit = cache.get(key) if cache is not None else None
+        if hit is None:
+            cls = sorted(set().union(*(_classes_of(r) for r in crules)))
+            if not cls:
+                continue
+            sub_rules = [_restrict(r, cls) for r in crules]
+            s = _Solver([prices[c] for c in cls], [counts[c] for c in cls], sub_rules, max(remaining, 1))
+            greedy, greedy_plan = s.greedy()
+            s.best, s.best_plan, s.best_fill = greedy, greedy_plan, ()
+            s.dfs(0, s.counts0, (), 0, 0)
+            apps = [(rid, tuple(cls[c] for c in cons), sav) for rid, cons, sav in s.best_plan]
+            fill = []
+            if s.best_fill:
+                left, assign = s.best_fill
+                fill = [(a[0], cls[c], left[c], a[1]) for c, a in enumerate(assign) if a is not None and left[c] > 0]
+            hit = (s.best, greedy, apps, fill, s.nodes, s.exhausted or s.truncated_steps > 0,
+                   s.pruned_bound, s.pruned_tt, s.truncated_steps)
+            if cache is not None:
+                cache[key] = hit
+        best, greedy, apps, fill, nodes, exhausted, pb, ptt, cut = hit
+        remaining -= nodes
+        out.saving += best
+        out.greedy_saving += greedy
+        out.nodes += nodes
+        out.exhausted |= exhausted
+        out.stats["components"] += 1
+        out.stats["pruned_by_bound"] += pb
+        out.stats["pruned_by_transposition"] += ptt
+        out.stats["truncated_option_steps"] += cut
+        out.applications.extend(apps)
+        out.fill.extend(fill)
+    return out

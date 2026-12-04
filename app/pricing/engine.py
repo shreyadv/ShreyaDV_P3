@@ -29,7 +29,7 @@ from .rules import Bundle, BuyXGetY, FixedOff, OrderThreshold, PercentOff
 from .search import BUNDLE, BXGY, UNIT, SRule, options_for, solve
 from .spread import spread
 
-DEFAULT_NODE_BUDGET = 20_000
+DEFAULT_NODE_BUDGET = 3_000
 MAX_ORDER_COMBOS = 64
 
 
@@ -94,16 +94,21 @@ def _eligibility(rule, ctx: PricingContext, gross: int) -> str | None:
     return None
 
 
-def _build_classes(units: list[_Unit], rules: list) -> tuple[list[tuple], list[list[int]]]:
-    """Merge interchangeable units: same price and same role eligibility."""
+def _build_classes(units: list[_Unit], lines: list[CartLine], rules: list) -> tuple[list[tuple], list[list[int]]]:
+    """Merge interchangeable units: same price and same role eligibility.
+    Eligibility is computed once per LINE (all units of a line are identical)."""
+    roles_per_rule = [_roles(r) for r in rules]
+    line_sig = []
+    for line in lines:
+        roles = tuple(t.matches(line.sku, line.category) for roles in roles_per_rule for t in roles)
+        line_sig.append((line.unit_price, roles) if any(roles) else None)
     sig_to_class: dict[tuple, int] = {}
     members: list[list[int]] = []
     sigs: list[tuple] = []
     for idx, u in enumerate(units):
-        roles = tuple(t.matches(u.sku, u.category) for r in rules for t in _roles(r))
-        if not any(roles):
+        sig = line_sig[u.line]
+        if sig is None:
             continue  # no item rule can touch this unit
-        sig = (u.price, roles)
         c = sig_to_class.get(sig)
         if c is None:
             c = len(members)
@@ -168,7 +173,7 @@ def price_cart(
         else:
             item_ok.append(r)
 
-    sigs, members = _build_classes(units, item_ok)
+    sigs, members = _build_classes(units, lines, item_ok)
     prices = [s[0] for s in sigs]
     counts = [len(m) for m in members]
     srules_all = [_project(r, units, members) for r in item_ok]
@@ -179,10 +184,14 @@ def price_cart(
     for r in order_ok:
         (grouped.setdefault(r.exclusivity_group, []) if r.exclusivity_group else free_order).append(r)
     group_names = sorted(grouped)
-    choice_lists = [grouped[g] + [None] for g in group_names]
+    item_groups = {r.exclusivity_group for r in item_ok if r.exclusivity_group}
+    # "No order rule from this group" only needs exploring when an item rule
+    # competes for the group; otherwise applying an order rule can only lower the total.
+    choice_lists = [grouped[g] + ([None] if g in item_groups else []) for g in group_names]
     combos = list(itertools.islice(itertools.product(*choice_lists), MAX_ORDER_COMBOS)) or [()]
 
     item_cache: dict[frozenset, _ItemOutcome] = {}
+    component_cache: dict = {}
     best = None
     for combo in combos:
         chosen = sorted(free_order + [r for r in combo if r is not None], key=rule_sort_key)
@@ -191,7 +200,7 @@ def price_cart(
         key = frozenset(s.id for s in srules)
         outcome = item_cache.get(key)
         if outcome is None:
-            res = solve(prices, counts, srules, budget=node_budget)
+            res = solve(prices, counts, srules, budget=node_budget, cache=component_cache)
             outcome = _ItemOutcome(res.saving, res, srules)
             item_cache[key] = outcome
         running = gross - outcome.saving
@@ -269,9 +278,9 @@ def price_cart(
         if g and g in group_winner:
             rejected[r.id] = f"exclusive_with:{group_winner[g]}"
         elif not r.is_order_level and not any(
-            options_for(s, full_counts, tuple(prices)) for s in srules_all if s.id == r.id
+            options_for(s, full_counts, tuple(prices), max_scan=50, max_branch=1)[0] for s in srules_all if s.id == r.id
         ):
-            rejected[r.id] = "insufficient_qualifying_items"
+            rejected[r.id] = "not_applicable_to_cart"
         else:
             rejected[r.id] = "worse_total"
 
@@ -327,6 +336,8 @@ def price_cart(
                 "rules_in_set": len(snapshot.rules),
                 "unit_classes": len(members),
                 "nodes": res.nodes,
+                # True if the node budget or an option cap cut the search short:
+                # the answer is then the best found (never worse than greedy).
                 "budget_exhausted": res.exhausted,
                 "item_saving": res.saving,
                 "greedy_item_saving": res.greedy_saving,
