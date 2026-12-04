@@ -4,6 +4,14 @@ Shreya DV · Aptos intern hiring 2027 · Problem 3
 
 Marketing publishes promotions as JSON. The engine prices every cart at the **lowest valid total**. It does this deterministically, with a trace of applied and rejected rules. It replays any old quote under the rule-set version it was priced with, and it enforces once-per-30-days offers across replicas.
 
+On top of the core it has:
+- stackable promotions and spend thresholds checked after item discounts
+- returns with exact refunds
+- a draft → simulate → approve workflow with rule linting
+- push-based version activation
+- monthly partitioning of quotes with retention
+- Prometheus metrics and OpenTelemetry traces
+
 The design, its trade-offs and failure modes are in **[DESIGN.md](DESIGN.md)**.
 
 ## Run it
@@ -11,17 +19,19 @@ The design, its trade-offs and failure modes are in **[DESIGN.md](DESIGN.md)**.
 ```bash
 docker compose up --build -d          # postgres + 2 app replicas (:8001, :8002) + nginx (:8080)
 docker compose run --rm harness       # golden pack, 200-way race, load test, invariant checker
-docker compose run --rm harness pytest -q          # 111 tests (unit, property, Postgres concurrency)
+docker compose run --rm harness pytest -q          # 132 tests (unit, property, Postgres concurrency, HTTP)
 docker compose down -v
 ```
 
-Load-test shape: `docker compose run --rm -e RPS=200 -e SECONDS=30 harness`.
+- Load-test shape: `docker compose run --rm -e RPS=200 -e SECONDS=30 harness`.
+- Admin endpoints need the `X-Admin-Key` header. The compose file sets a demo key, `dev-admin-key`; override it with `ADMIN_API_KEY=...`.
+- Traces and metrics dashboards: `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 docker compose --profile observability up -d` adds Jaeger (http://localhost:16686) and Prometheus (http://localhost:9090).
 
 **Without Docker** (Python 3.12+ and a local Postgres):
 
 ```bash
 pip install -r requirements-dev.txt
-export DATABASE_URL=postgresql://postgres@localhost:5432/promo
+export DATABASE_URL=postgresql://postgres@localhost:5432/promo ADMIN_API_KEY=dev-admin-key
 REPLICA_ID=r1 uvicorn app.main:app --port 8001 --workers 2 &
 REPLICA_ID=r2 uvicorn app.main:app --port 8002 --workers 2 &
 TEST_DATABASE_URL=postgresql://postgres@localhost:5432/postgres pytest -q
@@ -31,7 +41,7 @@ TEST_DATABASE_URL=postgresql://postgres@localhost:5432/postgres pytest -q
 ## Try it
 
 ```bash
-curl -s -XPOST localhost:8080/rulesets -H 'content-type: application/json' -d '{"rules":[
+curl -s -XPOST localhost:8080/rulesets -H 'X-Admin-Key: dev-admin-key' -H 'content-type: application/json' -d '{"rules":[
   {"id":"X","kind":"buy_x_get_y","buy":{"categories":["shirts"]},"get":{"skus":["cap"]},"buy_qty":2,"get_qty":1},
   {"id":"Y","kind":"percent_off","target":{"categories":["shirts"]},"percent":40}]}'
 sleep 2   # versions activate 1.5 s after publish, on every replica at once
@@ -46,16 +56,19 @@ curl -s localhost:8080/quotes/<quote_id>/replay       # -> "match": true
 
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/rulesets` | Validate, compile and publish a new immutable version. Optional `activate_at`; defaults to now + 1.5 s. |
-| GET | `/rulesets/active`, `/rulesets/{v}` | Version this replica serves now / a stored version |
 | POST | `/quotes` | Price a cart: `{lines:[{line_id,sku,category,unit_price,qty}], customer?:{id,visit_number}}` |
 | GET | `/quotes/{id}`, `/quotes/{id}/replay` | Stored quote / reprice under its own version and compare |
 | POST | `/orders` | Redeem a quote: claims once-per-N-days offers atomically, re-prices if one was lost. Idempotent per quote. |
-| POST | `/orders/{id}/confirm`, `/cancel` | Make claims permanent / release them. Only a **pending** order can be cancelled; a confirmed one returns 409 (reversal belongs to a returns flow). |
-| POST | `/simulate` | What past quotes (default: last 7 days) would cost under a **draft** rule set |
-| GET | `/health`, `/metrics` | Liveness; engine and request latency percentiles (per worker) |
+| POST | `/orders/{id}/confirm` | Make the order's offer claims permanent |
+| POST | `/orders/{id}/cancel` | Pending orders only: releases held claims. A confirmed order returns 409; use returns. |
+| POST | `/orders/{id}/returns` | Return units of a confirmed order (`Idempotency-Key` header required). Refund is each unit's exact share of its line's net. A full return gives the 30-day offer back. |
+| POST 🔑 | `/rulesets` | Direct publish of a new immutable version (automation). Returns lint warnings. |
+| POST 🔑 | `/drafts` → `/drafts/{id}/simulate` → `/drafts/{id}/approve` | Marketing workflow. Lint on create; simulation required; the approver (`X-Author`) must differ from the author. |
+| POST 🔑 | `/simulate` | What past quotes (default: last 7 days) would cost under a draft rule set |
+| GET | `/rulesets/active`, `/rulesets/{v}` | Version this replica serves now / a stored version |
+| GET | `/health`, `/metrics`, `/metrics/prometheus` | Liveness; JSON latency per worker; Prometheus text aggregated over all workers |
 
-All money is in **integer minor units** (paise or cents).
+🔑 = needs `X-Admin-Key`. All money is in **integer minor units** (paise or cents).
 
 ## Rule JSON
 
@@ -63,13 +76,13 @@ Every rule has `id`, `kind`, and optionally `priority` (higher wins ties), `excl
 
 | kind | fields | meaning |
 |---|---|---|
-| `percent_off` | `target`, `percent` (≤ 2 decimals) | % off each qualifying unit |
+| `percent_off` | `target`, `percent` (≤ 2 decimals), `stackable` | % off each qualifying unit. With `"stackable": true`, it applies after the other item promotions, on the remaining price, so it can stack (no group, limit or cap allowed). |
 | `fixed_off` | `target`, `amount` | amount off each qualifying unit, capped at its price |
 | `buy_x_get_y` | `buy`, `get`, `buy_qty`, `get_qty` | buy X from `buy`, get Y from `get` free; cheapest qualifying units are the free ones |
 | `bundle` | `components: [{target, qty}]`, `bundle_price` | these units together cost `bundle_price` |
-| `order_threshold` | `min_subtotal`, `percent` or `amount` | order-level discount if the **gross** subtotal reaches the threshold; spread across lines |
+| `order_threshold` | `min_subtotal`, `percent` or `amount`, `threshold_on` | order-level discount spread across lines. `"gross"` (default) checks the subtotal before discounts; `"net"` checks it after item promotions, and the search may give up item discounts to stay above it. |
 
-A `target` is `{"skus": [...], "categories": [...]}`. Each unit is used by at most one item-level rule. Order-level rules stack after item rules, in priority order. At most one rule per exclusivity group applies (across both layers).
+A `target` is `{"skus": [...], "categories": [...]}`. Each unit gets at most one non-stackable item promotion, then its stackable ones. Order-level rules come last, in priority order. At most one rule per exclusivity group applies (across both layers).
 
 ## Measured results
 
@@ -83,35 +96,40 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit is used by at mo
 | Load: **200 rps × 30 s**, 30-line carts, 500 rules, new version published mid-run | 6,000/6,000 succeeded (201), 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
 | Latency at 200 rps | server-side p95 **7.0 ms** (p99 12.3 ms); engine p95 5.1 ms; client-side p95 7.7 ms. Target: under 50 ms |
 | Offline checker (reads the DB directly) | 6,242 quotes and 202 orders consistent; 300 offline replays identical |
-| Search exactness under load | 22 of 6,000 quotes (0.4%) hit a search bound (`exact: false`); each is still never worse than greedy |
 
-From the test suite (`pytest`, 111 tests): 600/600 random carts equal an independent brute-force solver, and a greedy-only mutant is caught. The same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output, and shuffling the rule order in the JSON never changes a price or trace (300 random cases).
+The M4 figures above predate the stackable, net-threshold, returns, drafts and observability additions. With those added, the same harness on a 2-vCPU dev box (servers, Postgres and load generator sharing 2 cores) gives server p95 18.5 ms at 60 rps, and every check passes. The engine alone, on 300 realistic carts with the new rule mix, has p95 10.9 ms.
 
-`harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw. Both were under 8 ms here. On a 2-vCPU machine, the earlier development runs topped out around 100 rps: each quote cost about 13 ms of CPU there. On the M4 the median server-side request took about 5 ms.
+From the test suite (`pytest`, 132 tests):
+- **Brute force:** 1,000/1,000 random carts, including stackable rules and net thresholds, equal an independent brute-force solver. Three deliberately broken mutants are each caught: greedy only, saving instead of value, and the net cap ignored.
+- **Determinism:** the same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output. Shuffling the rule order in the JSON never changes a price or trace (300 random cases).
+- **Concurrency:** returns never over-refund, and the 30-day race holds across two connection pools.
+
+`harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw.
 
 ## Known limits
 
-- **Search bounds.** The search is exact on realistic carts (300/300 in a sweep). For pathological overlap (dozens of category-wide rules on one category) the deterministic bounds bite: the answer is the best found (never worse than greedy), latency is about 1.5 s, and the trace says `exact: false`.
-- **Gross threshold.** Spend thresholds use the gross subtotal, and item promotions are non-stackable. Both are deliberate (DESIGN.md §2, §7).
-- **Activation timing.** Activation relies on replica clocks agreeing to within about a second (NTP in production). A replica whose poller is more than 1.5 s behind keeps serving the previous version briefly. It never mixes versions.
+- **Search bounds.** The search is exact on 298 of 300 realistic carts. When a deterministic bound bites (node budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 1.5 s.
+- **Stackable rules** are percent-only and cannot be grouped or capped, so their effect stays exactly computable per unit.
+- **Approvals.** `X-Author` is self-declared. The four-eyes check stops accidents, not a determined insider holding the admin key; a real identity provider would close that.
+- **Activation timing.** Activation is pushed by LISTEN/NOTIFY, with a 250 ms poll as backup. It relies on replica clocks agreeing to within about a second (NTP in production). A replica that misses both keeps serving the previous version briefly, and never mixes versions.
 - **Caller-supplied visit number.** `visit_number` comes from the ordering channel; the engine doesn't count visits.
-- **Per-worker metrics.** `/metrics` is per worker process; there's no Prometheus aggregation.
-- **No authentication** on `/rulesets` or `/simulate`.
+- **Quote retention.** Quotes older than 13 months (`QUOTE_RETENTION_MONTHS`) are dropped with their partition and can no longer be replayed. Orders keep their own copy of the price.
 - **Persistence is synchronous.** If Postgres is down, quotes fail rather than return prices that can't be audited.
 
 ## Next week
 
-1. Move the search hot loop to bitsets in Rust or Cython to cut the 0.4% of searches that hit a bound, and to bring the pathological dense case well under a second.
-2. Add stackable item promotions and net-subtotal thresholds (a knapsack-aware bound in the search).
-3. Add a publish workflow: auth, a draft → simulate → approve flow, and rule linting ("this rule can never apply").
-4. Add a returns endpoint that uses the stored line allocations, and partition `quotes` by month with retention.
-5. Add OpenTelemetry traces and Prometheus metrics; push activation via LISTEN/NOTIFY as well as polling.
+1. Move the search hot loop to Rust or Cython bitsets, to bring the pathological dense case well under a second. It was left out because native builds for every target platform can't be verified in the time available, and realistic carts already price in about 11 ms.
+2. Add fixed-amount stackable promotions, and returns that re-price the remaining basket when a deal is broken (today a refund uses the stored allocation).
+3. Use real identities for publishing (OIDC, not a shared key plus `X-Author`), and add rule-level approvals.
+4. Export OpenTelemetry metrics and logs as well as traces, and add per-rule redemption dashboards.
 
 ## Layout
 
 ```
-app/pricing/   rules.py (JSON DSL) · compiler.py (index) · search.py (branch-and-bound) · spread.py · engine.py
-app/           main.py (HTTP) · versions.py (snapshots, activation) · orders.py (claims) · schema.sql
-tests/         unit, property (Hypothesis), brute-force reference, golden pack, Postgres concurrency
+app/pricing/   rules.py (JSON DSL) · compiler.py (index) · search.py (branch-and-bound) · spread.py · engine.py · lint.py
+app/           main.py (HTTP) · versions.py (snapshots, notify + poll) · orders.py (claims, returns) · partitions.py
+               observability.py (Prometheus, OpenTelemetry) · schema.sql
+tests/         unit, property (Hypothesis), brute-force reference, golden pack, Postgres concurrency, HTTP API
 harness/       datagen · golden_cases (40 carts) · golden · redeem_race · load · check_invariants · run_all.sh
+deploy/        nginx.conf · prometheus.yml
 ```
