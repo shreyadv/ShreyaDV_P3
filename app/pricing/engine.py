@@ -189,6 +189,9 @@ def price_cart(
     # "No order rule from this group" only needs exploring when an item rule
     # competes for the group; otherwise applying an order rule can only lower the total.
     choice_lists = [grouped[g] + ([None] if g in item_groups else []) for g in group_names]
+    all_combos = 1
+    for c in choice_lists:
+        all_combos *= len(c)
     combos = list(itertools.islice(itertools.product(*choice_lists), MAX_ORDER_COMBOS)) or [()]
 
     item_cache: dict[frozenset, _ItemOutcome] = {}
@@ -341,7 +344,9 @@ def price_cart(
                 # exact=False if the node budget or the per-step option cap cut
                 # the search short: the answer is then the best found, which
                 # is never worse than greedy (greedy seeds the search).
-                "exact": not res.exhausted and res.stats["truncated_option_steps"] == 0,
+                "exact": not res.exhausted and res.stats["truncated_option_steps"] == 0
+                and all_combos <= MAX_ORDER_COMBOS,
+                "order_layer_combinations": all_combos,
                 "budget_exhausted": res.exhausted,
                 "item_saving": res.saving,
                 "greedy_item_saving": res.greedy_saving,

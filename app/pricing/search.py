@@ -35,11 +35,21 @@ Search: depth-first branch-and-bound
   state is reached through different orders of the same applications. If we
   already arrived there with at least as much saving, the rest is identical,
   so the subtree is pruned.
-* Determinism: the search order is fixed and the incumbent is only replaced
-  on a STRICT improvement, so the first optimum in canonical order wins.
-  That gives the tie-break "higher priority, then lower rule id". The safety
-  limit is a NODE budget, not a wall-clock timeout, so even a truncated search
-  returns the same answer on every machine and every run.
+* Independent components: rules that share no unit class and no exclusivity
+  group cannot interact, so each connected component is solved on its own
+  and the savings add. Typical 30-line carts split into 10-20 tiny problems.
+* Incumbent: a greedy pass (biggest single saving first) runs first and seeds
+  the best-known answer, so bound pruning bites from the first node. The
+  search therefore never returns anything worse than greedy.
+* Determinism: rule order, option order and the incumbent seed are all fixed,
+  and the incumbent is replaced only on a STRICT improvement. Ties therefore
+  resolve the same way every run, in every process: if greedy's plan is
+  optimal it wins (greedy breaks its own ties by priority desc, rule id asc);
+  otherwise the first optimal plan in canonical depth-first order wins.
+* Bounds, not timeouts: a NODE budget per cart and a cap on branches per step
+  (MAX_SCAN / MAX_BRANCH). Both are deterministic, so even a truncated search
+  gives the same answer on every machine. When either bound bites, the trace
+  says exact=false. Realistic carts finish well inside both bounds.
 """
 from __future__ import annotations
 
@@ -49,8 +59,8 @@ from dataclasses import dataclass, field
 UNIT, BXGY, BUNDLE = "unit", "bxgy", "bundle"
 MAX_FILL_GROUP_COMBOS = 256
 # Search bounds (deterministic, so a truncated answer is still reproducible):
-MAX_SCAN = 400  # unit-class combinations examined per (rule, state)
-MAX_BRANCH = 12  # best options kept as branches per (rule, state)
+MAX_SCAN = 1000  # unit-class combinations examined per (rule, state)
+MAX_BRANCH = 24  # best options kept as branches per (rule, state)
 
 
 @dataclass(frozen=True)
