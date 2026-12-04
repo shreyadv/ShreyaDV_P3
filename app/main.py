@@ -19,7 +19,7 @@ from . import orders as orders_mod
 from .config import settings
 from .db import create_pool
 from .pricing.compiler import compile_ruleset
-from .pricing.engine import CartLine, PricingContext, price_cart
+from .pricing.engine import CartLine, PricingContext, outcome, price_cart
 from .pricing.rules import parse_ruleset
 from .versions import VersionCache
 
@@ -257,9 +257,11 @@ async def replay_quote(quote_id: uuid.UUID):
     return FastJSON({
         "quote_id": str(quote_id),
         "version": row["version"],
-        "match": replayed == original,
+        # match = same price, same lines, same applied/rejected rules + reasons, same version
+        "match": outcome(replayed) == outcome(original),
+        "diagnostics_match": replayed["trace"].get("search") == original["trace"].get("search"),
         "total_match": replayed["total"] == original["total"],
-        "trace_match": replayed["trace"] == original["trace"],
+        "trace_match": outcome(replayed)["trace"] == outcome(original)["trace"],
         "original_total": original["total"],
         "replayed_total": replayed["total"],
         "replayed": replayed,

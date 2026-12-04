@@ -29,6 +29,7 @@ from .rules import Bundle, BuyXGetY, FixedOff, OrderThreshold, PercentOff
 from .search import BUNDLE, BXGY, UNIT, SRule, options_for, solve
 from .spread import spread
 
+ENGINE_VERSION = "1.0"  # bump when pricing semantics change; stored with every quote
 DEFAULT_NODE_BUDGET = 3_000
 MAX_ORDER_COMBOS = 64
 
@@ -320,6 +321,7 @@ def price_cart(
     order_total = sum(order_disc)
     return {
         "version": snapshot.version,
+        "engine": ENGINE_VERSION,
         "ruleset_checksum": snapshot.checksum,
         "gross": gross,
         "item_discount": item_total,
@@ -347,3 +349,11 @@ def price_cart(
             },
         },
     }
+
+
+def outcome(result: dict) -> dict:
+    """The auditable part of a priced result: everything except the search
+    diagnostics (node counts etc.), which may legitimately differ between
+    engine builds without changing a single price."""
+    trace = {k: v for k, v in result["trace"].items() if k != "search"}
+    return {**result, "trace": trace}
