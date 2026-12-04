@@ -10,14 +10,15 @@ export DATABASE_URL="${DATABASE_URL:-postgresql://postgres:postgres@localhost:54
 RPS="${RPS:-200}"
 SECONDS_="${SECONDS:-30}"
 
+PY="${PYTHON:-python3}"
 status=0
 step() { echo; echo "==================== $1"; shift; "$@" || status=1; }
 
-step "1/4 golden pack (40 carts, both replicas, replay)" python -m harness.golden
-step "2/4 once-per-30-days race (200 concurrent orders, both replicas)" python -m harness.redeem_race --n 200
+step "1/4 golden pack (40 carts, both replicas, replay)" "$PY" -m harness.golden
+step "2/4 once-per-30-days race (200 concurrent orders, both replicas)" "$PY" -m harness.redeem_race --n 200
 step "3/4 load: ${RPS} rps x ${SECONDS_}s, 30-line carts, 500 rules, publish mid-run" \
-     python -m harness.load --rps "$RPS" --seconds "$SECONDS_"
-step "4/4 offline invariants (reads the database directly)" python -m harness.check_invariants
+     "$PY" -m harness.load --rps "$RPS" --seconds "$SECONDS_"
+step "4/4 offline invariants (reads the database directly)" "$PY" -m harness.check_invariants
 
 echo
 [ $status -eq 0 ] && echo "HARNESS: ALL PASSED" || echo "HARNESS: FAILURES (see above)"
