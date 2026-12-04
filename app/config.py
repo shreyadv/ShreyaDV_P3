@@ -20,6 +20,8 @@ class Settings:
     # Required for publish, drafts and simulation (header X-Admin-Key).
     # Unset -> those endpoints are disabled (503), never open.
     admin_api_key: str = os.getenv("ADMIN_API_KEY", "")
+    # Quotes older than this many whole months are dropped (orders keep their own copy).
+    quote_retention_months: int = int(os.getenv("QUOTE_RETENTION_MONTHS", "13"))
 
 
 settings = Settings()

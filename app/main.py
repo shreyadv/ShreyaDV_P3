@@ -25,6 +25,7 @@ from .pricing.engine import CartLine, PricingContext, outcome, price_cart
 from .pricing.rules import parse_ruleset
 from .observability import (ACTIVE_VERSION, CONTENT_TYPE, ENGINE_SECONDS, INEXACT, ORDERS, QUOTE_SECONDS, QUOTES,
                             REFUNDED, RETURNS, render_metrics, setup_tracing, tracer)
+from .partitions import maintain_forever
 from .versions import VersionCache
 
 MAX_UNITS_PER_CART = 2_000
@@ -117,6 +118,7 @@ class State:
     versions = VersionCache()
     poller: asyncio.Task | None = None
     listener: asyncio.Task | None = None
+    housekeeping: asyncio.Task | None = None
     engine_ms: deque = deque(maxlen=5_000)
     request_ms: deque = deque(maxlen=5_000)  # POST /quotes, end to end inside the server
     counters: dict = {"quotes": 0, "replays": 0, "orders": 0, "inexact_searches": 0}
@@ -132,9 +134,10 @@ async def lifespan(app: FastAPI):
     await S.versions.refresh(S.pool)
     S.poller = asyncio.create_task(S.versions.poll_forever(S.pool, settings.poll_interval_ms / 1000))
     S.listener = asyncio.create_task(S.versions.listen_forever(settings.database_url, S.pool))
+    S.housekeeping = asyncio.create_task(maintain_forever(S.pool, settings.quote_retention_months))
     yield
-    S.poller.cancel()
-    S.listener.cancel()
+    for task in (S.poller, S.listener, S.housekeeping):
+        task.cancel()
     await S.pool.close()
 
 

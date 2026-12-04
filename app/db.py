@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import orjson
 from pathlib import Path
 
@@ -19,4 +21,7 @@ async def create_pool(dsn: str, size: int) -> asyncpg.Pool:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", _SCHEMA_LOCK)
             await conn.execute(SCHEMA)
+        from .partitions import maintain
+
+        await maintain(conn, datetime.now(timezone.utc).date())  # partitions exist before the first quote
     return pool
