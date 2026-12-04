@@ -15,7 +15,7 @@ docker compose run --rm harness pytest -q          # 107 tests (unit, property, 
 docker compose down -v
 ```
 
-Load-test shape: `docker compose run --rm -e RPS=200 -e SECONDS=30 harness`. See *Measured results* for the cores you need.
+Load-test shape: `docker compose run --rm -e RPS=200 -e SECONDS=30 harness`.
 
 **Without Docker** (Python 3.12+ and a local Postgres):
 
@@ -73,20 +73,21 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit is used by at mo
 
 ## Measured results
 
-The harness ran against two replicas (2 uvicorn workers each) and Postgres in a **2-vCPU sandbox**, with the load generator on the same 2 cores:
+`docker compose run --rm -e RPS=200 -e SECONDS=30 harness` on an **Apple M4 MacBook Air** (Docker Desktop, 8 CPUs, 2 app replicas + Postgres + the load generator on the same machine):
 
 | Check | Result |
 |---|---|
 | Golden pack (40 hand-computed carts, 10 where greedy is wrong) | 40/40 correct over HTTP across replicas; greedy beaten on all 10; 40/40 replays match across 40 versions |
-| Random carts vs brute-force solver (Hypothesis) | 600/600 equal; a greedy-only mutant is caught |
-| Same cart priced 1,000 times; 3 processes with different hash seeds | identical |
 | 200 concurrent redemptions of a 30-day offer, one customer, both replicas | exactly 1 wins; 199 re-priced without it, reason in trace |
 | 20 concurrent `POST /orders` for one quote | 1 order |
-| Load: 30-line carts, 500 rules, new version published mid-run | 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
-| Load latency at **100 rps** (30 s) | server-side p95 **43–50 ms** per worker; engine p95 **19 ms**; client-side p95 102 ms |
-| Offline checker (reads the DB directly) | 3,242 quotes and 202 orders consistent; 300 offline replays identical |
+| Load: **200 rps × 30 s**, 30-line carts, 500 rules, new version published mid-run | 6,000/6,000 succeeded (201), 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
+| Latency at 200 rps | server-side p95 **7.0 ms** (p99 12.3 ms); engine p95 5.1 ms; client-side p95 7.7 ms. Target: under 50 ms |
+| Offline checker (reads the DB directly) | 6,242 quotes and 202 orders consistent; 300 offline replays identical |
+| Search exactness under load | 22 of 6,000 quotes (0.4%) hit a search bound (`exact: false`); each is still never worse than greedy |
 
-**About the 200 rps target.** One quote costs about 13 ms of CPU in total (engine ≈ 8 ms plus validation, JSON and the DB insert). So 200 rps needs about 2.6 cores for the app alone, which a 2-core box can't provide. That's why the run above stops at 100 rps. With 4+ cores, run `RPS=200`. `harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw, which also includes the generator's own CPU use.
+From the test suite (`pytest`, 107 tests): 600/600 random carts equal an independent brute-force solver, and a greedy-only mutant is caught. The same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output.
+
+`harness/load.py --judge server` (the default) judges latency measured inside the service. `--judge client` judges what the load generator saw. Both were under 8 ms here. On a 2-vCPU machine, the earlier development runs topped out around 100 rps: each quote costs about 13 ms of CPU there, against about 5 ms on the M4.
 
 ## Known limits
 
@@ -100,7 +101,7 @@ The harness ran against two replicas (2 uvicorn workers each) and Postgres in a 
 
 ## Next week
 
-1. Move the search hot loop to bitsets in Rust or Cython, or a process pool, for about 5× headroom per core. Then measure 200 rps on 4 cores.
+1. Move the search hot loop to bitsets in Rust or Cython to cut the 0.4% of searches that hit a bound, and to bring the pathological dense case well under a second.
 2. Add stackable item promotions and net-subtotal thresholds (a knapsack-aware bound in the search).
 3. Add a publish workflow: auth, a draft → simulate → approve flow, and rule linting ("this rule can never apply").
 4. Add a returns endpoint that uses the stored line allocations, and partition `quotes` by month with retention.
