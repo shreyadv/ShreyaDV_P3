@@ -24,6 +24,8 @@ import uuid
 
 import asyncpg
 
+from .observability import CLAIMS_LOST, tracer
+
 CLAIM_SQL = """
 INSERT INTO offer_claims AS oc (customer_id, rule_id, order_id, status, claimed_at, hold_until, window_days)
 VALUES ($1, $2, $3, 'held', now(), now() + make_interval(mins => $5), $4)
@@ -65,6 +67,12 @@ async def place_order(pool: asyncpg.Pool, quote_row, snapshot, reprice, hold_min
     `reprice(blocked_offers) -> result` re-prices the quote's cart under the
     quote's own version with extra offers blocked.
     """
+    with tracer.start_as_current_span("place_order") as span:
+        span.set_attribute("promo.quote_id", str(quote_row["id"]))
+        return await _place_order(pool, quote_row, snapshot, reprice, hold_minutes)
+
+
+async def _place_order(pool, quote_row, snapshot, reprice, hold_minutes):
     quote_id = quote_row["id"]
     request = dict(quote_row["request"])
     customer = (request.get("customer") or {}).get("id")
@@ -107,6 +115,7 @@ async def place_order(pool: asyncpg.Pool, quote_row, snapshot, reprice, hold_min
                     )
                 if not round_lost:
                     break
+                CLAIMS_LOST.inc(len(round_lost))
                 lost += round_lost
                 blocked = sorted(set(blocked) | set(round_lost))
                 result = reprice(blocked)

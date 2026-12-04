@@ -233,3 +233,25 @@ async def test_concurrent_returns_never_over_refund(pools):
     ])
     ok = [r for code, r in results if code == 201]
     assert len(ok) == 3 and sum(r["refund"] for r in ok) == o["total"]
+
+
+async def test_publish_notification_loads_version_without_polling(pools):
+    a, _, _ = pools
+    cache = VersionCache()
+    await cache.refresh(a)
+    known = max(cache.loaded)
+    dsn = a._connect_args[0]
+    task = asyncio.create_task(cache.listen_forever(dsn, a))
+    await asyncio.sleep(0.3)  # listener connected
+    doc = parse_ruleset({"rules": [{"id": "N", "kind": "percent_off", "target": {"skus": ["x"]}, "percent": 5}]})
+    async with a.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("INSERT INTO rule_sets (version, doc, checksum, activate_at) VALUES ($1, $2, 'n', now())",
+                               known + 1, doc.model_dump(mode="json"))
+            await conn.execute("SELECT pg_notify('rule_sets', $1)", str(known + 1))
+    for _ in range(40):  # no refresh() call here: only the notification can load it
+        if known + 1 in cache.loaded:
+            break
+        await asyncio.sleep(0.05)
+    task.cancel()
+    assert known + 1 in cache.loaded and cache.notifications >= 1

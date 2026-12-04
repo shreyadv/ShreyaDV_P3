@@ -23,6 +23,8 @@ from .pricing.compiler import compile_ruleset
 from .pricing.lint import lint
 from .pricing.engine import CartLine, PricingContext, outcome, price_cart
 from .pricing.rules import parse_ruleset
+from .observability import (ACTIVE_VERSION, CONTENT_TYPE, ENGINE_SECONDS, INEXACT, ORDERS, QUOTE_SECONDS, QUOTES,
+                            REFUNDED, RETURNS, render_metrics, setup_tracing, tracer)
 from .versions import VersionCache
 
 MAX_UNITS_PER_CART = 2_000
@@ -114,6 +116,7 @@ class State:
     pool = None
     versions = VersionCache()
     poller: asyncio.Task | None = None
+    listener: asyncio.Task | None = None
     engine_ms: deque = deque(maxlen=5_000)
     request_ms: deque = deque(maxlen=5_000)  # POST /quotes, end to end inside the server
     counters: dict = {"quotes": 0, "replays": 0, "orders": 0, "inexact_searches": 0}
@@ -124,11 +127,14 @@ S = State()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    setup_tracing(settings.replica_id)
     S.pool = await create_pool(settings.database_url, settings.pool_size)
     await S.versions.refresh(S.pool)
     S.poller = asyncio.create_task(S.versions.poll_forever(S.pool, settings.poll_interval_ms / 1000))
+    S.listener = asyncio.create_task(S.versions.listen_forever(settings.database_url, S.pool))
     yield
     S.poller.cancel()
+    S.listener.cancel()
     await S.pool.close()
 
 
@@ -148,7 +154,9 @@ class QuoteTimer:
         try:
             await self.inner(scope, receive, send)
         finally:
-            S.request_ms.append((time.perf_counter() - t0) * 1000)
+            elapsed = time.perf_counter() - t0
+            S.request_ms.append(elapsed * 1000)
+            QUOTE_SECONDS.observe(elapsed)
 
 
 app.add_middleware(QuoteTimer)
@@ -172,11 +180,22 @@ def _ctx(request: dict) -> PricingContext:
 
 
 def _price(snapshot, request: dict) -> dict:
-    t0 = time.perf_counter()
-    result = price_cart(snapshot, _lines(request), _ctx(request), node_budget=settings.node_budget)
-    S.engine_ms.append((time.perf_counter() - t0) * 1000)
-    if not result["trace"]["search"]["exact"]:
+    with tracer.start_as_current_span("price_cart") as span:
+        t0 = time.perf_counter()
+        result = price_cart(snapshot, _lines(request), _ctx(request), node_budget=settings.node_budget)
+        elapsed = time.perf_counter() - t0
+        search = result["trace"]["search"]
+        span.set_attribute("promo.version", snapshot.version)
+        span.set_attribute("promo.lines", len(request["lines"]))
+        span.set_attribute("promo.candidate_rules", search["candidate_rules"])
+        span.set_attribute("promo.search_nodes", search["nodes"])
+        span.set_attribute("promo.exact", search["exact"])
+        span.set_attribute("promo.total", result["total"])
+    S.engine_ms.append(elapsed * 1000)
+    ENGINE_SECONDS.observe(elapsed)
+    if not search["exact"]:
         S.counters["inexact_searches"] += 1
+        INEXACT.inc()
     return result
 
 
@@ -275,6 +294,8 @@ async def create_quote(body: QuoteIn):
         quote_id, snapshot.version, request, result, result["total"], settings.replica_id,
     )
     S.counters["quotes"] += 1
+    QUOTES.inc()
+    ACTIVE_VERSION.set(snapshot.version)
     # Return a Response directly: skips FastAPI's (slow) recursive encoder.
     return FastJSON({"quote_id": str(quote_id), **result}, status_code=201)
 
@@ -327,6 +348,7 @@ async def create_order(body: OrderIn):
 
     order, created = await orders_mod.place_order(S.pool, row, snapshot, reprice, settings.order_hold_minutes)
     S.counters["orders"] += int(created)
+    ORDERS.labels(outcome="created" if created else "existing").inc()
     return JSONResponse(order, status_code=201 if created else 200)
 
 
@@ -357,6 +379,9 @@ async def create_return(order_id: uuid.UUID, body: ReturnIn, idempotency_key: st
     code, out = await orders_mod.return_items(
         S.pool, order_id, [l.model_dump() for l in body.lines], idempotency_key
     )
+    if code == 201:
+        RETURNS.inc()
+        REFUNDED.inc(out["refund"])
     return JSONResponse(out, status_code=code)
 
 
@@ -471,6 +496,12 @@ async def health():
     )
 
 
+@app.get("/metrics/prometheus")
+async def prometheus_metrics():
+    """Prometheus text format, aggregated over every worker in this container."""
+    return Response(render_metrics(), media_type=CONTENT_TYPE)
+
+
 @app.get("/metrics")
 async def metrics():
     """Per worker process (pid included): each uvicorn worker keeps its own samples."""
@@ -483,4 +514,5 @@ async def metrics():
         return {"p50": p(0.5), "p95": p(0.95), "p99": p(0.99), "samples": len(xs)}
 
     return {"replica": settings.replica_id, "pid": os.getpid(), **S.counters,
+            "rule_set_notifications": S.versions.notifications,
             "engine_ms": summary(S.engine_ms), "quote_request_ms": summary(S.request_ms)}

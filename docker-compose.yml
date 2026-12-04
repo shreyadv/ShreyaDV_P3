@@ -1,6 +1,8 @@
 # docker compose up            -> postgres + 2 app replicas (+ nginx on :8080)
 # docker compose run --rm harness              -> full harness (golden, race, load, invariants)
 # docker compose run --rm harness pytest -q    -> test suite
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 docker compose --profile observability up -d
+#                               -> + Jaeger traces (:16686) and Prometheus (:9090)
 x-app: &app
   build: .
   restart: unless-stopped
@@ -17,6 +19,8 @@ x-app-env: &app-env
   NODE_BUDGET: "3000"
   # Demo value so the stack works out of the box; set your own outside a demo.
   ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key}
+  # Empty = tracing off. Set to http://jaeger:4318 with the observability profile.
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
 
 services:
   postgres:
@@ -69,3 +73,18 @@ services:
       app2:
         condition: service_healthy
     command: ["bash", "harness/run_all.sh"]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports: ["16686:16686", "4318:4318"]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    depends_on: [app1, app2]
