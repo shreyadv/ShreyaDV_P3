@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+ADMIN_KEY = os.getenv("ADMIN_API_KEY", "dev-admin-key")
 REPLICAS = [u.strip() for u in os.getenv("REPLICAS", "http://localhost:8001,http://localhost:8002").split(",") if u.strip()]
 
 
@@ -50,7 +51,7 @@ class Cluster:
         body = {"rules": rules, "note": note}
         if activate_in_ms is not None:
             body["activate_at"] = (datetime.now(timezone.utc) + timedelta(milliseconds=activate_in_ms)).isoformat()
-        r = await self.at(0).post("/rulesets", json=body)
+        r = await self.at(0).post("/rulesets", json=body, headers={"X-Admin-Key": ADMIN_KEY})
         r.raise_for_status()
         return r.json()["version"]
 

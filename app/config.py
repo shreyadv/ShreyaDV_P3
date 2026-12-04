@@ -17,6 +17,9 @@ class Settings:
     # Deterministic safety limit for the best-price search.
     node_budget: int = int(os.getenv("NODE_BUDGET", "3000"))
     pool_size: int = int(os.getenv("DB_POOL_SIZE", "10"))
+    # Required for publish, drafts and simulation (header X-Admin-Key).
+    # Unset -> those endpoints are disabled (503), never open.
+    admin_api_key: str = os.getenv("ADMIN_API_KEY", "")
 
 
 settings = Settings()

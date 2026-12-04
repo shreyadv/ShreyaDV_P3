@@ -15,6 +15,8 @@ x-app-env: &app-env
   ACTIVATION_DELAY_MS: "1500"
   ORDER_HOLD_MINUTES: "15"
   NODE_BUDGET: "3000"
+  # Demo value so the stack works out of the box; set your own outside a demo.
+  ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key}
 
 services:
   postgres:
@@ -58,6 +60,7 @@ services:
       REPLICAS: http://app1:8000,http://app2:8000
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/promo
       TEST_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key}
       RPS: "200"
       SECONDS: "30"
     depends_on:

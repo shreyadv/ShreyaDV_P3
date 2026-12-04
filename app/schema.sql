@@ -71,3 +71,19 @@ CREATE TABLE IF NOT EXISTS order_returns (
     created_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
     UNIQUE (order_id, idempotency_key)
 );
+
+-- Marketing drafts: draft -> simulated -> published. The approver must be a
+-- different person from the author (four-eyes), and must have seen a simulation.
+CREATE TABLE IF NOT EXISTS rule_drafts (
+    id           UUID         PRIMARY KEY,
+    doc          JSONB        NOT NULL,
+    author       TEXT         NOT NULL,
+    note         TEXT,
+    lint         JSONB        NOT NULL,
+    status       TEXT         NOT NULL CHECK (status IN ('draft', 'simulated', 'published')),
+    simulation   JSONB,
+    approver     TEXT,
+    version      INT          REFERENCES rule_sets(version),
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);

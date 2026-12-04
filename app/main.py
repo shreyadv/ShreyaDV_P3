@@ -3,6 +3,7 @@ in app/pricing (pure), concurrency-sensitive redemption in app/orders.py."""
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import time
 import uuid
@@ -10,7 +11,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 import orjson
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -19,6 +20,7 @@ from . import orders as orders_mod
 from .config import settings
 from .db import create_pool
 from .pricing.compiler import compile_ruleset
+from .pricing.lint import lint
 from .pricing.engine import CartLine, PricingContext, outcome, price_cart
 from .pricing.rules import parse_ruleset
 from .versions import VersionCache
@@ -78,11 +80,23 @@ class ReturnIn(BaseModel):
     lines: list[ReturnLineIn] = Field(min_length=1, max_length=200)
 
 
-class SimulateIn(BaseModel):
-    rules: list[dict]
+class WindowIn(BaseModel):
     since: datetime | None = None
     until: datetime | None = None
     limit: int = Field(default=5_000, ge=1, le=50_000)
+
+
+class SimulateIn(WindowIn):
+    rules: list[dict]
+
+
+class DraftIn(BaseModel):
+    rules: list[dict]
+    note: str | None = None
+
+
+class ApproveIn(BaseModel):
+    activate_at: datetime | None = None
 
 
 class FastJSON(Response):
@@ -179,28 +193,49 @@ def _needs_claim_lookup(snapshot, lines: list[CartLine]) -> bool:
     return any(r.limit for r in snapshot.order_rules)
 
 
-# ------------------------------------------------------------------ rule sets
-@app.post("/rulesets", status_code=201)
-async def publish(body: PublishIn):
+# ------------------------------------------------------------------ admin auth
+def require_admin(x_admin_key: str | None = Header(default=None)) -> None:
+    """Publishing prices and reading history is an admin action. A missing
+    server key disables these endpoints rather than leaving them open."""
+    if not settings.admin_api_key:
+        raise HTTPException(503, {"error": "admin_key_not_configured"})
+    if not x_admin_key or not hmac.compare_digest(x_admin_key, settings.admin_api_key):
+        raise HTTPException(401, {"error": "invalid_admin_key"})
+
+
+def _parse(rules: list[dict]):
     try:
-        doc = parse_ruleset({"rules": body.rules})
+        doc = parse_ruleset({"rules": rules})
         compile_ruleset(0, doc)  # reject anything that would not compile
+        return doc
     except ValidationError as e:
         raise HTTPException(422, {"error": "invalid_ruleset", "details": e.errors(include_url=False, include_context=False)})
-    activate_at = body.activate_at or (
-        datetime.now(timezone.utc) + timedelta(milliseconds=settings.activation_delay_ms)
+
+
+async def _publish(conn, doc, activate_at: datetime | None, note: str | None) -> dict:
+    """Must run inside a transaction on `conn`."""
+    activate_at = activate_at or (datetime.now(timezone.utc) + timedelta(milliseconds=settings.activation_delay_ms))
+    await conn.execute("SELECT pg_advisory_xact_lock(72002)")  # serialise version numbering
+    version = await conn.fetchval("SELECT COALESCE(MAX(version), 0) + 1 FROM rule_sets")
+    snap = compile_ruleset(version, doc)
+    await conn.execute(
+        "INSERT INTO rule_sets (version, doc, checksum, activate_at, note) VALUES ($1, $2, $3, $4, $5)",
+        version, doc.model_dump(mode="json"), snap.checksum, activate_at, note,
     )
+    # Wake every replica now instead of waiting for its next poll (polling stays as the fallback).
+    await conn.execute("SELECT pg_notify('rule_sets', $1)", str(version))
+    return {"version": version, "activate_at": activate_at.isoformat(), "checksum": snap.checksum,
+            "rules": len(doc.rules), "lint": lint(doc)}
+
+
+# ------------------------------------------------------------------ rule sets
+@app.post("/rulesets", status_code=201, dependencies=[Depends(require_admin)])
+async def publish(body: PublishIn):
+    """Direct publish (automation, emergencies). Marketing uses /drafts."""
+    doc = _parse(body.rules)
     async with S.pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock(72002)")  # serialise version numbering
-            version = await conn.fetchval("SELECT COALESCE(MAX(version), 0) + 1 FROM rule_sets")
-            snap = compile_ruleset(version, doc)
-            await conn.execute(
-                "INSERT INTO rule_sets (version, doc, checksum, activate_at, note) VALUES ($1, $2, $3, $4, $5)",
-                version, doc.model_dump(mode="json"), snap.checksum, activate_at, body.note,
-            )
-    return {"version": version, "activate_at": activate_at.isoformat(), "checksum": snap.checksum,
-            "rules": len(doc.rules)}
+            return await _publish(conn, doc, body.activate_at, body.note)
 
 
 @app.get("/rulesets/active")
@@ -326,18 +361,12 @@ async def create_return(order_id: uuid.UUID, body: ReturnIn, idempotency_key: st
 
 
 # ------------------------------------------------------------------ simulation (level 3)
-@app.post("/simulate")
-async def simulate(body: SimulateIn):
-    """What would past quotes have cost under a DRAFT rule set? Read-only."""
-    try:
-        draft = compile_ruleset(-1, parse_ruleset({"rules": body.rules}))
-    except ValidationError as e:
-        raise HTTPException(422, {"error": "invalid_ruleset", "details": e.errors(include_url=False, include_context=False)})
-    until = body.until or datetime.now(timezone.utc)
-    since = body.since or (until - timedelta(days=7))
+async def _simulate(draft, w: WindowIn) -> dict:
+    until = w.until or datetime.now(timezone.utc)
+    since = w.since or (until - timedelta(days=7))
     rows = await S.pool.fetch(
         "SELECT id, request, total FROM quotes WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at, id LIMIT $3",
-        since, until, body.limit,
+        since, until, w.limit,
     )
     current = draft_total = changed = 0
     deltas = []
@@ -358,6 +387,76 @@ async def simulate(body: SimulateIn):
         "quotes_changed": changed,
         "largest_changes": [{"quote_id": q, "delta": d} for d, q in deltas[:10]],
     }
+
+
+@app.post("/simulate", dependencies=[Depends(require_admin)])
+async def simulate(body: SimulateIn):
+    """What would past quotes have cost under a DRAFT rule set? Read-only."""
+    return await _simulate(compile_ruleset(-1, _parse(body.rules)), body)
+
+
+# ------------------------------------------------------------------ drafts: draft -> simulate -> approve
+def _draft_view(row) -> dict:
+    return {"draft_id": str(row["id"]), "status": row["status"], "author": row["author"], "approver": row["approver"],
+            "note": row["note"], "lint": row["lint"], "simulation": row["simulation"], "version": row["version"],
+            "rules": len(row["doc"]["rules"])}
+
+
+@app.post("/drafts", status_code=201, dependencies=[Depends(require_admin)])
+async def create_draft(body: DraftIn, x_author: str = Header(...)):
+    doc = _parse(body.rules)
+    row = await S.pool.fetchrow(
+        "INSERT INTO rule_drafts (id, doc, author, note, lint, status) VALUES ($1, $2, $3, $4, $5, 'draft') RETURNING *",
+        uuid.uuid4(), doc.model_dump(mode="json"), x_author, body.note, lint(doc),
+    )
+    return _draft_view(row)
+
+
+@app.get("/drafts/{draft_id}", dependencies=[Depends(require_admin)])
+async def get_draft(draft_id: uuid.UUID):
+    row = await S.pool.fetchrow("SELECT * FROM rule_drafts WHERE id = $1", draft_id)
+    if row is None:
+        raise HTTPException(404, {"error": "draft_not_found"})
+    return _draft_view(row)
+
+
+@app.post("/drafts/{draft_id}/simulate", dependencies=[Depends(require_admin)])
+async def simulate_draft(draft_id: uuid.UUID, body: WindowIn):
+    row = await S.pool.fetchrow("SELECT * FROM rule_drafts WHERE id = $1", draft_id)
+    if row is None:
+        raise HTTPException(404, {"error": "draft_not_found"})
+    if row["status"] == "published":
+        raise HTTPException(409, {"error": "draft_already_published", "version": row["version"]})
+    sim = await _simulate(compile_ruleset(-1, parse_ruleset(row["doc"])), body)
+    row = await S.pool.fetchrow(
+        "UPDATE rule_drafts SET status = 'simulated', simulation = $2, updated_at = now() WHERE id = $1 RETURNING *",
+        draft_id, sim,
+    )
+    return _draft_view(row)
+
+
+@app.post("/drafts/{draft_id}/approve", dependencies=[Depends(require_admin)])
+async def approve_draft(draft_id: uuid.UUID, body: ApproveIn, x_author: str = Header(...)):
+    """Publish a draft. Requires a simulation first, and a different person
+    from the author (four-eyes)."""
+    async with S.pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow("SELECT * FROM rule_drafts WHERE id = $1 FOR UPDATE", draft_id)
+            if row is None:
+                raise HTTPException(404, {"error": "draft_not_found"})
+            if row["status"] == "published":
+                return _draft_view(row)  # idempotent
+            if row["status"] != "simulated":
+                raise HTTPException(409, {"error": "simulate_before_approving"})
+            if x_author == row["author"]:
+                raise HTTPException(409, {"error": "four_eyes", "message": "the author cannot approve their own draft"})
+            pub = await _publish(conn, parse_ruleset(row["doc"]), body.activate_at, f"draft {draft_id}: {row['note'] or ''}")
+            row = await conn.fetchrow(
+                """UPDATE rule_drafts SET status = 'published', approver = $2, version = $3, updated_at = now()
+                   WHERE id = $1 RETURNING *""",
+                draft_id, x_author, pub["version"],
+            )
+    return {**_draft_view(row), "activate_at": pub["activate_at"]}
 
 
 # ------------------------------------------------------------------ ops
