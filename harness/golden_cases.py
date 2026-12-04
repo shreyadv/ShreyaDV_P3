@@ -1,7 +1,7 @@
 """The 40-cart golden pack. Every expected total was worked out by hand
 (the arithmetic is in each `why`), NOT produced by running the engine.
 
-`greedy_total` marks the 9 carts where "take the biggest saving first" is
+`greedy_total` marks the 10 carts where "take the biggest saving first" is
 wrong; the harness checks the engine beats it on each.
 """
 from __future__ import annotations
