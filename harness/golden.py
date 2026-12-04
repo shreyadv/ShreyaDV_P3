@@ -15,7 +15,7 @@ from harness.golden_cases import CASES
 
 
 async def run_case(cl: Cluster, i: int, c: dict, run_id: str) -> tuple[bool, str, str | None]:
-    version = await cl.publish(c["rules"], immediate=True, note=f"golden {c['id']}")
+    version = await cl.publish(c["rules"], note=f"golden {c['id']}")
     await cl.wait_active(version)
     body = {"lines": c["lines"]}
     if c["customer"] is not None:

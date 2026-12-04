@@ -4,13 +4,15 @@ Seeded, so every run (and every replica) sees the same data.
 """
 from __future__ import annotations
 
+import functools
 import random
 
 N_CATEGORIES = 40
 N_SKUS = 2_000
 
 
-def catalog(seed: int = 7) -> list[dict]:
+@functools.lru_cache(maxsize=4)
+def catalog(seed: int = 7) -> tuple[dict, ...]:
     rnd = random.Random(seed)
     items = []
     for i in range(N_SKUS):
@@ -21,7 +23,7 @@ def catalog(seed: int = 7) -> list[dict]:
                 "unit_price": rnd.choice([99, 149, 199, 249, 299, 399, 499, 599, 799, 999, 1299, 1999, 2499]),
             }
         )
-    return items
+    return tuple(items)
 
 
 def ruleset(n_rules: int = 500, seed: int = 11, tag: str = "") -> dict:

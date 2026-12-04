@@ -1,4 +1,4 @@
-import json
+import orjson
 from pathlib import Path
 
 import asyncpg
@@ -8,7 +8,9 @@ _SCHEMA_LOCK = 72_001  # advisory lock id: replicas create the schema one at a t
 
 
 async def _init_conn(conn: asyncpg.Connection) -> None:
-    await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
+    await conn.set_type_codec(
+        "jsonb", encoder=lambda v: orjson.dumps(v).decode(), decoder=orjson.loads, schema="pg_catalog"
+    )
 
 
 async def create_pool(dsn: str, size: int) -> asyncpg.Pool:

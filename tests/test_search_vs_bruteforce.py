@@ -70,7 +70,7 @@ def test_engine_matches_bruteforce(rules, raw):
     lines = to_lines(raw)
     snap = compile_ruleset(1, parse_ruleset(rules))
     res = price_cart(snap, [CartLine(**l) for l in lines], PricingContext())
-    assert not res["trace"]["search"]["budget_exhausted"]
+    assert res["trace"]["search"]["exact"]
     assert res["total"] == brute_force_total(rules, lines)
     assert_result_invariants(res, lines)
 

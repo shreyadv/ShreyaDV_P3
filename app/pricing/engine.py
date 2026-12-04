@@ -336,8 +336,10 @@ def price_cart(
                 "rules_in_set": len(snapshot.rules),
                 "unit_classes": len(members),
                 "nodes": res.nodes,
-                # True if the node budget or an option cap cut the search short:
-                # the answer is then the best found (never worse than greedy).
+                # exact=False if the node budget or the per-step option cap cut
+                # the search short: the answer is then the best found, which
+                # is never worse than greedy (greedy seeds the search).
+                "exact": not res.exhausted and res.stats["truncated_option_steps"] == 0,
                 "budget_exhausted": res.exhausted,
                 "item_saving": res.saving,
                 "greedy_item_saving": res.greedy_saving,

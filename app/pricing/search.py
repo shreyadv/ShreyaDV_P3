@@ -471,7 +471,7 @@ def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict |
             if s.best_fill:
                 left, assign = s.best_fill
                 fill = [(a[0], cls[c], left[c], a[1]) for c, a in enumerate(assign) if a is not None and left[c] > 0]
-            hit = (s.best, greedy, apps, fill, s.nodes, s.exhausted or s.truncated_steps > 0,
+            hit = (s.best, greedy, apps, fill, s.nodes, s.exhausted,
                    s.pruned_bound, s.pruned_tt, s.truncated_steps)
             if cache is not None:
                 cache[key] = hit

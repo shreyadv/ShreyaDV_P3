@@ -3,6 +3,7 @@ in app/pricing (pure), concurrency-sensitive redemption in app/orders.py."""
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 from collections import deque
@@ -10,7 +11,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse
+import orjson
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from . import orders as orders_mod
@@ -72,13 +74,24 @@ class SimulateIn(BaseModel):
     limit: int = Field(default=5_000, ge=1, le=50_000)
 
 
+class FastJSON(Response):
+    """JSON via orjson: the quote payload (lines + full trace) is large, and
+    the stdlib encoder was a visible share of request time."""
+
+    media_type = "application/json"
+
+    def render(self, content) -> bytes:
+        return orjson.dumps(content)
+
+
 # ------------------------------------------------------------------ state
 class State:
     pool = None
     versions = VersionCache()
     poller: asyncio.Task | None = None
     engine_ms: deque = deque(maxlen=5_000)
-    counters: dict = {"quotes": 0, "replays": 0, "orders": 0, "budget_exhausted": 0}
+    request_ms: deque = deque(maxlen=5_000)  # POST /quotes, end to end inside the server
+    counters: dict = {"quotes": 0, "replays": 0, "orders": 0, "inexact_searches": 0}
 
 
 S = State()
@@ -94,7 +107,26 @@ async def lifespan(app: FastAPI):
     await S.pool.close()
 
 
-app = FastAPI(title="Promotion & pricing engine", lifespan=lifespan)
+app = FastAPI(title="Promotion & pricing engine", lifespan=lifespan, default_response_class=FastJSON)
+
+
+class QuoteTimer:
+    """Tiny ASGI middleware: server-side latency of POST /quotes."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/quotes" or scope["method"] != "POST":
+            return await self.inner(scope, receive, send)
+        t0 = time.perf_counter()
+        try:
+            await self.inner(scope, receive, send)
+        finally:
+            S.request_ms.append((time.perf_counter() - t0) * 1000)
+
+
+app.add_middleware(QuoteTimer)
 
 
 # ------------------------------------------------------------------ helpers
@@ -118,8 +150,8 @@ def _price(snapshot, request: dict) -> dict:
     t0 = time.perf_counter()
     result = price_cart(snapshot, _lines(request), _ctx(request), node_budget=settings.node_budget)
     S.engine_ms.append((time.perf_counter() - t0) * 1000)
-    if result["trace"]["search"]["budget_exhausted"]:
-        S.counters["budget_exhausted"] += 1
+    if not result["trace"]["search"]["exact"]:
+        S.counters["inexact_searches"] += 1
     return result
 
 
@@ -197,7 +229,8 @@ async def create_quote(body: QuoteIn):
         quote_id, snapshot.version, request, result, result["total"], settings.replica_id,
     )
     S.counters["quotes"] += 1
-    return {"quote_id": str(quote_id), **result}
+    # Return a Response directly: skips FastAPI's (slow) recursive encoder.
+    return FastJSON({"quote_id": str(quote_id), **result}, status_code=201)
 
 
 async def _quote_row(quote_id: uuid.UUID):
@@ -221,7 +254,7 @@ async def replay_quote(quote_id: uuid.UUID):
     replayed = _price(snapshot, row["request"])
     original = row["result"]
     S.counters["replays"] += 1
-    return {
+    return FastJSON({
         "quote_id": str(quote_id),
         "version": row["version"],
         "match": replayed == original,
@@ -230,7 +263,7 @@ async def replay_quote(quote_id: uuid.UUID):
         "original_total": original["total"],
         "replayed_total": replayed["total"],
         "replayed": replayed,
-    }
+    })
 
 
 # ------------------------------------------------------------------ orders
@@ -318,10 +351,14 @@ async def health():
 
 @app.get("/metrics")
 async def metrics():
-    xs = sorted(S.engine_ms)
+    """Per worker process (pid included): each uvicorn worker keeps its own samples."""
 
-    def pct(p):
-        return round(xs[min(len(xs) - 1, int(p * len(xs)))], 3) if xs else None
+    def summary(samples):
+        xs = sorted(samples)
+        if not xs:
+            return None
+        p = lambda q: round(xs[min(len(xs) - 1, int(q * len(xs)))], 2)  # noqa: E731
+        return {"p50": p(0.5), "p95": p(0.95), "p99": p(0.99), "samples": len(xs)}
 
-    return {"replica": settings.replica_id, **S.counters,
-            "engine_ms": {"p50": pct(0.5), "p95": pct(0.95), "p99": pct(0.99), "samples": len(xs)}}
+    return {"replica": settings.replica_id, "pid": os.getpid(), **S.counters,
+            "engine_ms": summary(S.engine_ms), "quote_request_ms": summary(S.request_ms)}

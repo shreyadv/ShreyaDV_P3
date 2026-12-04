@@ -7,7 +7,7 @@ import itertools
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -43,16 +43,20 @@ class Cluster:
                     sys.exit(f"replica {c.base_url} not healthy")
                 await asyncio.sleep(0.5)
 
-    async def publish(self, rules: list[dict], immediate: bool = False, note: str = "") -> int:
+    async def publish(self, rules: list[dict], activate_in_ms: int | None = 700, note: str = "") -> int:
+        """activate_in_ms must exceed the replicas' poll interval (250 ms) so
+        every worker has loaded the version before it activates. None = use
+        the server default (1.5 s)."""
         body = {"rules": rules, "note": note}
-        if immediate:
-            body["activate_at"] = datetime.now(timezone.utc).isoformat()
+        if activate_in_ms is not None:
+            body["activate_at"] = (datetime.now(timezone.utc) + timedelta(milliseconds=activate_in_ms)).isoformat()
         r = await self.at(0).post("/rulesets", json=body)
         r.raise_for_status()
         return r.json()["version"]
 
     async def wait_active(self, version: int, timeout_s: float = 15):
-        """Block until EVERY replica serves `version` (or newer)."""
+        """Block until EVERY replica serves `version` (or newer). A small
+        grace period covers the other worker process behind each port."""
         deadline = time.time() + timeout_s
         for c in self.clients:
             while True:
@@ -62,6 +66,7 @@ class Cluster:
                 if time.time() > deadline:
                     sys.exit(f"{c.base_url} did not activate v{version}")
                 await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)
 
 
 def pct(xs: list[float], p: float) -> float:
