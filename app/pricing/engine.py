@@ -3,21 +3,22 @@ no clock, no randomness -> the same input always gives the same output,
 which is what makes /replay and the 1,000-run determinism test possible.
 
 Layers
-  1. eligibility  : conditions (nth visit), customer limits, thresholds
-  2. order layer  : choose order-level rules (enumerating exclusivity
-                    groups that contain order rules); everything else in
-                    the order layer always applies
+  1. eligibility  : conditions (nth visit), customer limits, gross thresholds
+  2. order layer  : enumerate the order-rule choices that matter (exclusivity
+                    groups with order rules, optional net-threshold rules)
   3. item layer   : branch-and-bound search (search.py) for the best set of
-                    item-level applications, given the order-layer choice
-  4. allocation   : map classes back to concrete units, spread every saving
+                    non-stackable item applications, given that choice. A
+                    chosen net-threshold rule becomes a cap on the search
+  4. stack layer  : stackable percent rules on each unit's remaining price
+  5. allocation   : map classes back to concrete units, spread every saving
                     to lines with the exact largest-remainder method
-  5. trace        : applied rules, units, savings, rejected rules + reasons
+  6. trace        : applied rules, units, savings, rejected rules + reasons
 
-Order-level thresholds are checked against the GROSS merchandise subtotal
-(before discounts). Because of that, the best item-level plan does not depend
-on which order-level rule is chosen (lower post-item subtotal always means a
-lower final total), so the two layers can be optimised separately and the
-order layer is just a small enumeration.
+Why the layers can be optimised separately: for a fixed order-layer choice
+the final total only falls as the item layer's value rises (order discounts
+are monotone), so "maximise item value" is the right objective; gross
+thresholds do not depend on the item layer at all, and net thresholds are
+handled exactly as a cap on it.
 """
 from __future__ import annotations
 
@@ -25,13 +26,13 @@ import itertools
 from dataclasses import dataclass, field
 
 from .compiler import CompiledRuleSet, rule_sort_key
-from .rules import Bundle, BuyXGetY, FixedOff, OrderThreshold, PercentOff
-from .search import BUNDLE, BXGY, UNIT, SRule, options_for, solve
+from .rules import Bundle, BuyXGetY, FixedOff, OrderThreshold, PercentOff, pct_of
+from .search import BUNDLE, BXGY, UNIT, SRule, final_price, options_for, solve, unit_order
 from .spread import spread
 
-ENGINE_VERSION = "1.0"  # bump when pricing semantics change; stored with every quote
+ENGINE_VERSION = "1.1"  # bump when pricing semantics change; stored with every quote
 DEFAULT_NODE_BUDGET = 3_000
-MAX_ORDER_COMBOS = 64
+MAX_ORDER_COMBOS = 1024
 
 
 @dataclass(frozen=True)
@@ -62,14 +63,7 @@ class _Unit:
     category: str
     discount: int = 0
     rule: str | None = None
-
-
-@dataclass
-class _ItemOutcome:
-    saving: int
-    result: object
-    srules: list
-    classes: list = field(default_factory=list)
+    stacked: dict = field(default_factory=dict)
 
 
 def _roles(rule) -> list:
@@ -82,6 +76,10 @@ def _roles(rule) -> list:
     return []
 
 
+def _is_stackable(rule) -> bool:
+    return isinstance(rule, PercentOff) and rule.stackable
+
+
 def _eligibility(rule, ctx: PricingContext, gross: int) -> str | None:
     if rule.conditions.nth_visit is not None and ctx.visit_number != rule.conditions.nth_visit:
         return f"condition_not_met:nth_visit(visit={ctx.visit_number},needs={rule.conditions.nth_visit})"
@@ -90,13 +88,15 @@ def _eligibility(rule, ctx: PricingContext, gross: int) -> str | None:
             return "customer_limit:requires_customer_id"
         if rule.id in ctx.blocked_offers:
             return f"customer_limit:already_redeemed_within_{rule.limit.once_per_days}_days"
+    # A net subtotal can never exceed the gross one, so this check is final for both kinds.
     if isinstance(rule, OrderThreshold) and gross < rule.min_subtotal:
         return f"threshold_not_met(gross={gross},needs={rule.min_subtotal})"
     return None
 
 
 def _build_classes(units: list[_Unit], lines: list[CartLine], rules: list) -> tuple[list[tuple], list[list[int]]]:
-    """Merge interchangeable units: same price and same role eligibility.
+    """Merge interchangeable units: same price and same role eligibility
+    (stackable rules included, so every unit of a class has the same stack).
     Eligibility is computed once per LINE (all units of a line are identical)."""
     roles_per_rule = [_roles(r) for r in rules]
     line_sig = []
@@ -120,13 +120,14 @@ def _build_classes(units: list[_Unit], lines: list[CartLine], rules: list) -> tu
     return sigs, members
 
 
-def _project(rule, units: list[_Unit], members: list[list[int]]) -> SRule:
+def _project(rule, units: list[_Unit], members: list[list[int]], class_stack) -> SRule:
     reps = [units[m[0]] for m in members]
     prices = [u.price for u in reps]
     common = dict(id=rule.id, group=rule.exclusivity_group, max_apps=rule.effective_max_applications)
     if isinstance(rule, (PercentOff, FixedOff)):
         sav = tuple(rule.unit_saving(p) if rule.target.matches(u.sku, u.category) else 0 for u, p in zip(reps, prices))
-        return SRule(kind=UNIT, unit_saving=sav, **common)
+        val = tuple(final_price(p, st) - final_price(p - s, st) for p, s, st in zip(prices, sav, class_stack))
+        return SRule(kind=UNIT, unit_saving=sav, unit_value=val, **common)
     if isinstance(rule, BuyXGetY):
         return SRule(
             kind=BXGY,
@@ -174,40 +175,74 @@ def price_cart(
         else:
             item_ok.append(r)
 
-    sigs, members = _build_classes(units, lines, item_ok)
+    ns_ok = [r for r in item_ok if not _is_stackable(r)]
+    stack_ok = [r for r in item_ok if _is_stackable(r)]  # canonical order
+    line_stack = [tuple(r.bps for r in stack_ok if r.target.matches(l.sku, l.category)) for l in lines]
+    sigs, members = _build_classes(units, lines, ns_ok + stack_ok)
     prices = [s[0] for s in sigs]
     counts = [len(m) for m in members]
-    srules_all = [_project(r, units, members) for r in item_ok]
+    class_stack = [line_stack[units[m[0]].line] for m in members]
+    srules_all = [_project(r, units, members, class_stack) for r in ns_ok]
+    # Item total if no non-stackable promotion applied (stackable ones still do).
+    base_total = sum(l.qty * final_price(l.unit_price, line_stack[i]) for i, l in enumerate(lines))
 
     # ---- 2+3. order-layer enumeration, item-layer search per choice
     grouped: dict[str, list] = {}
-    free_order = []
+    free_order, optional_net = [], []
     for r in order_ok:
-        (grouped.setdefault(r.exclusivity_group, []) if r.exclusivity_group else free_order).append(r)
+        if r.exclusivity_group:
+            grouped.setdefault(r.exclusivity_group, []).append(r)
+        elif r.threshold_on == "net":
+            optional_net.append(r)  # may be worth giving up item discounts for, or not
+        else:
+            free_order.append(r)  # always applies: can only lower the total
     group_names = sorted(grouped)
-    item_groups = {r.exclusivity_group for r in item_ok if r.exclusivity_group}
-    # "No order rule from this group" only needs exploring when an item rule
-    # competes for the group; otherwise applying an order rule can only lower the total.
-    choice_lists = [grouped[g] + ([None] if g in item_groups else []) for g in group_names]
+    item_groups = {r.exclusivity_group for r in ns_ok if r.exclusivity_group}
+    # "No order rule from this group" must be explored when an item rule
+    # competes for the group, or when a net rule in it may be unreachable.
+    choice_lists = [
+        grouped[g] + ([None] if g in item_groups or any(r.threshold_on == "net" for r in grouped[g]) else [])
+        for g in group_names
+    ]
+    if optional_net:
+        # Ungrouped net rules only constrain the cart through the HIGHEST
+        # threshold taken, and every extra order discount can only lower the
+        # total. So for each threshold level take every net rule at or below
+        # it: one choice per distinct level instead of 2^n subsets (exact).
+        levels = sorted({r.min_subtotal for r in optional_net})
+        choice_lists.append([()] + [tuple(r for r in optional_net if r.min_subtotal <= lv) for lv in levels])
     all_combos = 1
     for c in choice_lists:
         all_combos *= len(c)
     combos = list(itertools.islice(itertools.product(*choice_lists), MAX_ORDER_COMBOS)) or [()]
 
-    item_cache: dict[frozenset, _ItemOutcome] = {}
+    solved: dict = {}
     component_cache: dict = {}
     best = None
     for combo in combos:
-        chosen = sorted(free_order + [r for r in combo if r is not None], key=rule_sort_key)
+        picked = [r for el in combo for r in (el if isinstance(el, tuple) else ((el,) if el is not None else ()))]
+        chosen = sorted(free_order + picked, key=rule_sort_key)
+        floors = [r.min_subtotal for r in chosen if r.threshold_on == "net"]
+        cap = base_total - max(floors) if floors else None
+        if cap is not None and cap < 0:
+            continue  # this choice can never meet its net threshold
         blocked_groups = {r.exclusivity_group for r in chosen if r.exclusivity_group}
         srules = [s for s in srules_all if s.group not in blocked_groups]
-        key = frozenset(s.id for s in srules)
-        outcome = item_cache.get(key)
-        if outcome is None:
-            res = solve(prices, counts, srules, budget=node_budget, cache=component_cache)
-            outcome = _ItemOutcome(res.saving, res, srules)
-            item_cache[key] = outcome
-        running = gross - outcome.saving
+        ids = frozenset(s.id for s in srules)
+        res = solved.get((ids, None))
+        if res is None:
+            res = solve(prices, counts, srules, budget=node_budget, cache=component_cache, stack=class_stack)
+            solved[(ids, None)] = res
+        if cap is not None and res.value > cap:
+            # The unconstrained best would drop the order below the net
+            # threshold: solve the knapsack. (If it fits, it is also the
+            # best plan under the cap, so no second search is needed.)
+            res = solved.get((ids, cap))
+            if res is None:
+                res = solve(prices, counts, srules, budget=node_budget, cache=component_cache,
+                            stack=class_stack, cap=cap)
+                solved[(ids, cap)] = res
+        running = base_total - res.value
         order_applied = []
         for r in chosen:
             d = r.discount_on(running)
@@ -215,10 +250,10 @@ def price_cart(
                 order_applied.append((r, d))
                 running -= d
         if best is None or running < best[0]:  # strict: first combo wins ties
-            best = (running, outcome, order_applied)
+            best = (running, res, order_applied)
 
-    total, outcome, order_applied = best
-    res = outcome.result
+    total, res, order_applied = best
+    item_final = base_total - res.value
 
     # ---- 4. allocation to concrete units and lines
     queues = [list(m) for m in members]
@@ -230,7 +265,8 @@ def price_cart(
         return units[queues[c].pop(0)]
 
     for rule_id, consumption, saving in res.applications:
-        us = [take(c) for c in consumption]
+        # same unit order the search used to value this application
+        us = [take(c) for c in unit_order(consumption, prices, class_stack)]
         for u, share in zip(us, spread(saving, [u.price for u in us])):
             u.discount += share
             u.rule = rule_id
@@ -246,6 +282,22 @@ def price_cart(
             applied_saving[rule_id] = applied_saving.get(rule_id, 0) + per_unit
             applied_count[rule_id] = applied_count.get(rule_id, 0) + 1
 
+    # ---- stack layer: each unit's stackable percentages on its remaining price
+    stack_units: dict[str, list[str]] = {}
+    stack_saving: dict[str, int] = {}
+    for u in units:
+        stack_rules = [r for r in stack_ok if r.target.matches(u.sku, u.category)]
+        remaining = u.price - u.discount
+        for r in stack_rules:
+            d = pct_of(remaining, r.bps)
+            if d:
+                u.stacked[r.id] = d
+                remaining -= d
+                stack_units.setdefault(r.id, []).append(u.uid)
+                stack_saving[r.id] = stack_saving.get(r.id, 0) + d
+    if sum(u.price - u.discount - sum(u.stacked.values()) for u in units) != item_final:
+        raise RuntimeError("internal: item allocation does not match the searched value")
+
     n_lines = len(lines)
     item_disc = [0] * n_lines
     line_rules: list[dict[str, int]] = [dict() for _ in range(n_lines)]
@@ -253,6 +305,9 @@ def price_cart(
         if u.discount:
             item_disc[u.line] += u.discount
             line_rules[u.line][u.rule] = line_rules[u.line].get(u.rule, 0) + u.discount
+        for rid, d in u.stacked.items():
+            item_disc[u.line] += d
+            line_rules[u.line][rid] = line_rules[u.line].get(rid, 0) + d
     net = [lines[i].unit_price * lines[i].qty - item_disc[i] for i in range(n_lines)]
     order_disc = [0] * n_lines
     order_trace = []
@@ -268,7 +323,7 @@ def price_cart(
         )
 
     # ---- 5. trace
-    applied_ids = set(applied_saving) | {r.id for r, _ in order_applied}
+    applied_ids = set(applied_saving) | set(stack_saving) | {r.id for r, _ in order_applied}
     group_winner: dict[str, str] = {}
     for rid in sorted(applied_ids):
         g = snapshot.rules[rid].exclusivity_group
@@ -281,9 +336,11 @@ def price_cart(
         g = r.exclusivity_group
         if g and g in group_winner:
             rejected[r.id] = f"exclusive_with:{group_winner[g]}"
-        elif not r.is_order_level and not any(
-            options_for(s, full_counts, tuple(prices))[0] for s in srules_all if s.id == r.id
-        ):
+        elif r.is_order_level and r.threshold_on == "net" and item_final < r.min_subtotal:
+            rejected[r.id] = f"threshold_not_met(net={item_final},needs={r.min_subtotal})"
+        elif _is_stackable(r) or (not r.is_order_level and not any(
+            options_for(s, full_counts, tuple(prices), class_stack)[0] for s in srules_all if s.id == r.id
+        )):
             rejected[r.id] = "not_applicable_to_cart"
         else:
             rejected[r.id] = "worse_total"
@@ -298,6 +355,16 @@ def price_cart(
             "saving": applied_saving[r.id],
         }
         for r in item_rules_sorted
+    ] + [
+        {
+            "rule": r.id,
+            "kind": r.kind,
+            "stackable": True,
+            "applications": len(stack_units[r.id]),
+            "units": stack_units[r.id],
+            "saving": stack_saving[r.id],
+        }
+        for r in stack_ok if r.id in stack_saving
     ] + order_trace
     rejected_list = [
         {"rule": rid, "reason": rejected[rid]}
@@ -352,7 +419,10 @@ def price_cart(
                 "order_layer_combinations": all_combos,
                 "budget_exhausted": res.exhausted,
                 "item_saving": res.saving,
+                "item_value": res.value,
+                "stacked_saving": sum(stack_saving.values()),
                 "greedy_item_saving": res.greedy_saving,
+                "greedy_item_value": res.greedy_value,
                 **res.stats,
             },
         },

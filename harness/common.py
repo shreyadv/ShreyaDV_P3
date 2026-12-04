@@ -89,7 +89,7 @@ def check_money(res: dict, lines: list[dict]) -> list[str]:
         errs.append("negative line")
     if sum(a["saving"] for a in res["trace"]["applied"]) != res["total_discount"]:
         errs.append("trace savings != discount")
-    units = [u for a in res["trace"]["applied"] for u in a.get("units", [])]
+    units = [u for a in res["trace"]["applied"] if not a.get("stackable") for u in a.get("units", [])]
     if len(units) != len(set(units)):
         errs.append("unit used by two promotions")
     if res["trace"]["version"] != res["version"]:

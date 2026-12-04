@@ -28,10 +28,20 @@ common = st.fixed_dictionaries(
 )
 
 
+def _assemble(rid, common_fields, body):
+    rule = {"id": rid, **{k: v for k, v in common_fields.items() if v is not None}, **body}
+    if rule.get("stackable"):  # stackable rules carry no group / cap by definition
+        rule.pop("exclusivity_group", None)
+        rule.pop("max_applications", None)
+    return rule
+
+
 def rule_strategy(i):
     rid = f"r{i}"
     item = st.one_of(
         st.builds(lambda t, p: {"kind": "percent_off", "target": t, "percent": p}, target, st.sampled_from([10, 25, 40, 50, 100])),
+        st.builds(lambda t, p: {"kind": "percent_off", "target": t, "percent": p, "stackable": True},
+                  target, st.sampled_from([5, 10, 12.5, 33])),
         st.builds(lambda t, a: {"kind": "fixed_off", "target": t, "amount": a}, target, st.sampled_from([50, 150, 500])),
         st.builds(
             lambda b, g, x, y: {"kind": "buy_x_get_y", "buy": b, "get": g, "buy_qty": x, "get_qty": y},
@@ -42,12 +52,13 @@ def rule_strategy(i):
             target, target, st.sampled_from([300, 900, 1500]),
         ),
         st.builds(
-            lambda m, d: {"kind": "order_threshold", "min_subtotal": m, **d},
-            st.sampled_from([0, 1000, 3000]),
+            lambda m, on, d: {"kind": "order_threshold", "min_subtotal": m, "threshold_on": on, **d},
+            st.sampled_from([0, 1000, 2500, 3000, 4000]),
+            st.sampled_from(["gross", "net"]),
             st.one_of(st.builds(lambda p: {"percent": p}, st.sampled_from([5, 10])), st.builds(lambda a: {"amount": a}, st.sampled_from([100, 700]))),
         ),
     )
-    return st.builds(lambda c, body: {"id": rid, **{k: v for k, v in c.items() if v is not None}, **body}, common, item)
+    return st.builds(lambda c, body: _assemble(rid, c, body), common, item)
 
 
 rulesets = st.integers(1, 5).flatmap(lambda n: st.tuples(*[rule_strategy(i) for i in range(n)])).map(lambda rs: {"rules": list(rs)})
@@ -64,7 +75,7 @@ def to_lines(raw):
     ]
 
 
-@settings(max_examples=600, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=1000, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(rulesets, carts)
 def test_engine_matches_bruteforce(rules, raw):
     lines = to_lines(raw)
@@ -81,7 +92,7 @@ def test_never_worse_than_greedy(rules, raw):
     lines = to_lines(raw)
     snap = compile_ruleset(1, parse_ruleset(rules))
     s = price_cart(snap, [CartLine(**l) for l in lines], PricingContext())["trace"]["search"]
-    assert s["item_saving"] >= s["greedy_item_saving"]
+    assert s["item_value"] >= s["greedy_item_value"]
 
 
 @settings(max_examples=300, deadline=None)

@@ -174,3 +174,59 @@ def test_realistic_cart_reports_exact():
     res = run([X, Y], SHIRTS_CAP)
     s = res["trace"]["search"]
     assert s["exact"] is True and s["fill_group_fallbacks"] == 0
+
+
+# ---------------------------------------------------------------- stackable + net thresholds
+
+
+def test_stackable_compounds_on_the_promoted_price():
+    """40% off shirts, then a stackable 10% staff discount: 2000 -> 1200 -> 1080."""
+    staff = {"id": "STAFF", "kind": "percent_off", "target": {"categories": ["shirts"]}, "percent": 10, "stackable": True}
+    res = run([Y, staff], [L("l1", "shirt", 2000, 2, "shirts")])
+    assert res["total"] == 2160
+    applied = {a["rule"]: a for a in res["trace"]["applied"]}
+    assert applied["Y"]["saving"] == 1600 and applied["STAFF"]["saving"] == 240
+    assert applied["STAFF"]["stackable"] is True and applied["STAFF"]["units"] == ["shirt#1", "shirt#2"]
+
+
+def test_stackable_changes_where_a_capped_discount_should_go():
+    """A one-off 300 off can go on a or b. a also gets a stackable 50%, so 300
+    off a is only worth 150 to the customer (1000->500 vs 700->350). It must
+    go on b: 500 + 700 = 1200, not 350 + 1000 = 1350."""
+    once = {"id": "ONE", "kind": "fixed_off", "target": {"skus": ["a", "b"]}, "amount": 300, "max_applications": 1}
+    half = {"id": "HALF", "kind": "percent_off", "target": {"skus": ["a"]}, "percent": 50, "stackable": True}
+    res = run([once, half], [L("1", "a", 1000), L("2", "b", 1000)])
+    assert res["total"] == 1200
+    assert {a["rule"]: a["units"] for a in res["trace"]["applied"]}["ONE"] == ["b#1"]
+
+
+def test_net_threshold_keeps_just_enough_item_discount():
+    """Spend 2000 AFTER item discounts, get 500 off. 10% off each of two 1100
+    items: both -> net 1980 (no order discount) = 1980; none -> 2200-500 = 1700;
+    exactly one -> 2090 >= 2000 -> 2090-500 = 1590. Best: one."""
+    p10 = {"id": "P10", "kind": "percent_off", "target": {"skus": ["x"]}, "percent": 10}
+    net = {"id": "NET", "kind": "order_threshold", "min_subtotal": 2000, "amount": 500, "threshold_on": "net"}
+    res = run([p10, net], [L("1", "x", 1100, 2)])
+    assert res["total"] == 1590
+    assert [(a["rule"], a["saving"]) for a in res["trace"]["applied"]] == [("P10", 110), ("NET", 500)]
+
+
+def test_net_threshold_is_dropped_when_item_discounts_are_worth_more():
+    p50 = {"id": "P50", "kind": "percent_off", "target": {"skus": ["x"]}, "percent": 50}
+    net = {"id": "NET", "kind": "order_threshold", "min_subtotal": 2000, "amount": 50, "threshold_on": "net"}
+    res = run([p50, net], [L("1", "x", 1100, 2)])
+    assert res["total"] == 1100
+    assert res["trace"]["rejected"] == [{"rule": "NET", "reason": "threshold_not_met(net=1100,needs=2000)"}]
+
+
+def test_gross_threshold_ignores_item_discounts():
+    p50 = {"id": "P50", "kind": "percent_off", "target": {"skus": ["x"]}, "percent": 50}
+    gross = {"id": "G", "kind": "order_threshold", "min_subtotal": 2000, "amount": 50}
+    assert run([p50, gross], [L("1", "x", 1100, 2)])["total"] == 1100 - 50
+
+
+def test_stackable_rule_cannot_be_grouped_or_capped():
+    for extra in ({"exclusivity_group": "g"}, {"max_applications": 1}, {"limit": {"once_per_days": 30}}):
+        with pytest.raises(ValidationError):
+            parse_ruleset({"rules": [{"id": "S", "kind": "percent_off", "target": {"skus": ["x"]}, "percent": 5,
+                                      "stackable": True, **extra}]})

@@ -54,13 +54,18 @@ def ruleset(n_rules: int = 500, seed: int = 11, tag: str = "") -> dict:
             get = buy if rnd.random() < 0.5 else {"skus": skus(1, 4)}
             rules.append({**base, "kind": "buy_x_get_y", "buy": buy, "get": get,
                           "buy_qty": rnd.randint(1, 3), "get_qty": 1})
-        elif roll < 0.95:
+        elif roll < 0.93:
             comps = [{"target": {"skus": skus(2, 8)}, "qty": 1} for _ in range(rnd.randint(2, 3))]
             rules.append({**base, "kind": "bundle", "components": comps,
                           "bundle_price": rnd.choice([499, 999, 1499, 1999])})
-        else:
+        elif roll < 0.97:
             body = {"percent": rnd.choice([5, 10])} if rnd.random() < 0.5 else {"amount": rnd.choice([200, 500])}
-            rules.append({**base, "kind": "order_threshold", "min_subtotal": rnd.choice([5000, 10000, 20000]), **body})
+            rules.append({**base, "kind": "order_threshold", "min_subtotal": rnd.choice([5000, 10000, 20000]),
+                          "threshold_on": rnd.choice(["gross", "net"]), **body})
+        else:  # stackable category discount (no group: stackable rules cannot have one)
+            base.pop("exclusivity_group", None)
+            rules.append({**base, "kind": "percent_off", "target": {"categories": [cats()]},
+                          "percent": rnd.choice([3, 5]), "stackable": True})
     # one customer-limited offer that every identified customer can hit
     rules.append({"id": f"ONCE30{tag}", "kind": "order_threshold", "min_subtotal": 0, "amount": 300,
                   "limit": {"once_per_days": 30}, "priority": 5})

@@ -75,17 +75,30 @@ def _to_bps(v: float) -> int:
 
 
 class PercentOff(_RuleBase):
-    """Percentage off each qualifying unit."""
+    """Percentage off each qualifying unit.
+
+    stackable=False (default): uses the unit; each unit gets at most one
+    non-stackable item promotion. stackable=True: applied AFTER those, on the
+    unit's remaining price, compounding with other stackable rules (e.g. a 5%
+    staff discount on top of a promotion). Stackable rules cannot sit in an
+    exclusivity group or carry limits/caps: they always apply when eligible."""
 
     kind: Literal["percent_off"]
     target: Target
     percent: float
+    stackable: bool = False
 
     @field_validator("percent")
     @classmethod
     def _check(cls, v: float) -> float:
         _to_bps(v)
         return v
+
+    @model_validator(mode="after")
+    def _stackable_is_simple(self) -> "PercentOff":
+        if self.stackable and (self.exclusivity_group or self.limit or self.max_applications):
+            raise ValueError("a stackable rule cannot have exclusivity_group, limit or max_applications")
+        return self
 
     @property
     def bps(self) -> int:
@@ -134,12 +147,16 @@ class Bundle(_RuleBase):
 
 
 class OrderThreshold(_RuleBase):
-    """Order-level: spend at least `min_subtotal` (gross, before any discount),
-    get `percent` off or `amount` off the order. Applied after item-level
-    promotions and spread across lines."""
+    """Order-level: spend at least `min_subtotal`, get `percent` or `amount`
+    off the order. Applied after item-level promotions, spread across lines.
+
+    threshold_on="gross" (default): checked on the subtotal before any
+    discount. "net": checked on the subtotal AFTER item-level promotions, so
+    the search may give up item discounts to keep the order above it."""
 
     kind: Literal["order_threshold"]
     min_subtotal: int = Field(ge=0)
+    threshold_on: Literal["gross", "net"] = "gross"
     percent: float | None = None
     amount: int | None = Field(default=None, gt=0)
 

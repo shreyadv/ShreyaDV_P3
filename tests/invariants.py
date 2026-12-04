@@ -13,8 +13,8 @@ def assert_result_invariants(res: dict, lines: list[dict]) -> None:
         assert l["net"] >= 0
         assert sum(l["discounts"].values()) == l["item_discount"] + l["order_discount"]
     applied = res["trace"]["applied"]
-    # every unit used by at most one item-level promotion
-    units = [u for a in applied for u in a.get("units", [])]
+    # every unit used by at most one NON-stackable item promotion
+    units = [u for a in applied if not a.get("stackable") for u in a.get("units", [])]
     assert len(units) == len(set(units))
     assert sum(a["saving"] for a in applied) == res["total_discount"]
     # every order-level allocation sums exactly to its saving

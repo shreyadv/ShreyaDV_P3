@@ -51,17 +51,64 @@ Search: depth-first branch-and-bound
   leaf (MAX_FILL_GROUP_COMBOS). All are deterministic, so even a truncated search
   gives the same answer on every machine. When any bound bites, the trace
   says exact=false. Realistic carts finish well inside both bounds.
+
+Objective: VALUE, not raw saving
+--------------------------------
+Stackable percent rules apply after this layer, compounding on each unit's
+remaining price. So a saving is worth value = f(p) - f(p - share) on each unit,
+where f applies that unit's stackable percentages (with integer rounding). A
+unit's final price depends only on its own share, so value is exactly additive
+and the search maximises it. With no stackable rules f is the identity and
+value == saving. 0 <= value <= saving always, so the saving-based bounds stay valid.
+
+Net-subtotal thresholds: an optional CAP on total value
+-------------------------------------------------------
+An order rule checked against the post-item subtotal needs
+final_item_total = base_total - value >= threshold, i.e. value <= cap. With
+a cap the problem is a knapsack: components are no longer independent and
+"take every unit's best fill rule" may overshoot, so every rule is branched
+on, options that would exceed the cap are skipped, and the bound is
+min(bound, cap - value_so_far). The transposition table then only prunes
+exact repeats (a bigger prefix no longer dominates: it leaves less room).
 """
 from __future__ import annotations
 
+
 import itertools
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from .rules import pct_of
+from .spread import spread
 
 UNIT, BXGY, BUNDLE = "unit", "bxgy", "bundle"
 MAX_FILL_GROUP_COMBOS = 256
 # Search bounds (deterministic, so a truncated answer is still reproducible):
 MAX_SCAN = 1000  # unit-class combinations examined per (rule, state)
 MAX_BRANCH = 24  # best options kept as branches per (rule, state)
+
+
+def final_price(x: int, stack_bps: tuple[int, ...]) -> int:
+    """A unit's price after its stackable percentages, applied in canonical
+    order, each rounded half-up in integers."""
+    for b in stack_bps:
+        x -= pct_of(x, b)
+    return x
+
+
+def unit_order(consumption, prices, stack) -> list[int]:
+    """Canonical order of the units in one application before its saving is
+    spread over them: by (price, stackable rules). Units that compare equal
+    are interchangeable, so the spread, and therefore the value, is the same
+    whatever order they were picked in. The engine allocates in this order too."""
+    return sorted(consumption, key=lambda c: (prices[c], stack[c]))
+
+
+def app_value(consumption, saving, prices, stack) -> int:
+    order = unit_order(consumption, prices, stack)
+    if not any(stack[c] for c in order):
+        return saving
+    shares = spread(saving, [prices[c] for c in order])
+    return sum(final_price(prices[c], stack[c]) - final_price(prices[c] - s, stack[c]) for c, s in zip(order, shares))
 
 
 @dataclass(frozen=True)
@@ -73,6 +120,7 @@ class SRule:
     kind: str
     max_apps: int | None
     unit_saving: tuple[int, ...] = ()  # UNIT: saving per unit of each class
+    unit_value: tuple[int, ...] = ()  # UNIT: value per unit of each class
     buy_ok: tuple[bool, ...] = ()  # BXGY
     get_ok: tuple[bool, ...] = ()
     x: int = 0
@@ -90,16 +138,19 @@ class SRule:
 class Option:
     consumption: tuple[int, ...]  # class index per consumed unit, sorted
     saving: int
+    value: int
 
 
 @dataclass
 class SearchResult:
     saving: int
+    value: int
     applications: list[tuple[str, tuple[int, ...], int]]  # (rule id, classes, saving)
     fill: list[tuple[str, int, int, int]]  # (rule id, class, units, saving per unit)
     nodes: int = 0
     exhausted: bool = False
     greedy_saving: int = 0
+    greedy_value: int = 0
     stats: dict = field(default_factory=dict)
 
 
@@ -140,15 +191,16 @@ def _bxgy_saving(rule: SRule, classes: tuple[int, ...], prices: tuple[int, ...])
     return sum(free)
 
 
-def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...],
+def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...], stack=None,
                 max_scan: int = MAX_SCAN, max_branch: int = MAX_BRANCH) -> tuple[list[Option], bool]:
-    """Distinct ways to apply ONE application of `rule`, best saving first.
+    """Distinct ways to apply ONE application of `rule`, best value first.
 
     Returns (options, truncated). Enumeration visits expensive classes first
     and stops after `max_scan` combinations; only the `max_branch` best are
     kept. `truncated` is True when either bound cut something off, and is
     surfaced in the trace. For realistic carts neither bound binds."""
     n = len(counts)
+    stack = stack if stack is not None else ((),) * n
     avail = list(counts)
     found: dict[tuple[int, ...], int] = {}
     scanned = 0
@@ -194,7 +246,12 @@ def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...],
             return True
 
         rec(0, [])
-    opts = [Option(k, v) for k, v in sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))]
+    opts = []
+    for cons, sav in found.items():
+        val = rule.unit_value[cons[0]] if rule.kind == UNIT else app_value(cons, sav, prices, stack)
+        if val > 0:
+            opts.append(Option(cons, sav, val))
+    opts.sort(key=lambda o: (-o.value, -o.saving, o.consumption))
     if len(opts) > max_branch:
         opts, truncated = opts[:max_branch], True
     return opts, truncated
@@ -211,7 +268,8 @@ def _feasible(opt: Option, counts) -> bool:
 
 
 def _share(rule: SRule, prices: tuple[int, ...]) -> list[float]:
-    """Upper bound on the saving one unit of each class can earn via `rule`."""
+    """Upper bound on the saving (hence also the value) one unit of each
+    class can earn via `rule`."""
     n = len(prices)
     if rule.kind == UNIT:
         return [float(s) for s in rule.unit_saving]
@@ -231,14 +289,19 @@ def _share(rule: SRule, prices: tuple[int, ...]) -> list[float]:
 
 
 class _Solver:
-    def __init__(self, prices, counts, rules: list[SRule], budget: int):
+    def __init__(self, prices, counts, rules: list[SRule], budget: int, stack=None, cap: int | None = None):
         self.prices = tuple(prices)
         self.counts0 = tuple(counts)
         self.n = len(prices)
+        self.stack = tuple(stack) if stack is not None else ((),) * self.n
+        self.cap = cap
         self.ordered = list(rules)  # canonical order (caller sorts)
-        self.rule_classes = [_classes_of(r) for r in self.ordered]
-        self.complex = [r for r in rules if not r.is_fill]
-        self.fill = [r for r in rules if r.is_fill]
+        if cap is None:
+            self.complex = [r for r in rules if not r.is_fill]
+            self.fill = [r for r in rules if r.is_fill]
+        else:  # knapsack mode: branch on everything, including per-unit rules
+            self.complex = list(rules)
+            self.fill = []
         self.budget = budget
         self.nodes = 0
         self.pruned_bound = 0
@@ -272,7 +335,7 @@ class _Solver:
             else:
                 self.fill_groups.setdefault(r.group, []).append(r)
 
-    # -- leaf: exact assignment of leftover units to fill rules
+    # -- leaf: exact assignment of leftover units to fill rules (no cap)
     def leaf(self, counts, locks):
         key = (counts, locks)
         hit = self.leaf_cache.get(key)
@@ -290,7 +353,7 @@ class _Solver:
             self.fill_fallbacks += 1
             pick = []
             for opts in choices:
-                pick.append(max(opts, key=lambda r: sum(counts[c] * r.unit_saving[c] for c in range(self.n))))
+                pick.append(max(opts, key=lambda r: sum(counts[c] * r.unit_value[c] for c in range(self.n))))
             iterator = [tuple(pick)]
         else:
             iterator = itertools.product(*choices) if choices else [()]
@@ -304,12 +367,12 @@ class _Solver:
                 if not counts[c]:
                     assign.append(None)
                     continue
-                top, top_s = None, 0
+                top, top_v = None, 0
                 for r in allowed:  # canonical order: strict > keeps the first
-                    if r.unit_saving[c] > top_s:
-                        top, top_s = r, r.unit_saving[c]
-                assign.append((top.id, top_s) if top else None)
-                val += counts[c] * top_s
+                    if r.unit_value[c] > top_v:
+                        top, top_v = r, r.unit_value[c]
+                assign.append((top.id, top.unit_saving[c], top_v) if top else None)
+                val += counts[c] * top_v
             if val > best_val:
                 best_val, best_assign = val, tuple(assign)
         res = (best_val, best_assign)
@@ -320,7 +383,7 @@ class _Solver:
         key = (i, counts)
         hit = self.opt_cache.get(key)
         if hit is None:
-            hit, cut = options_for(self.complex[i], counts, self.prices)
+            hit, cut = options_for(self.complex[i], counts, self.prices, self.stack)
             self.truncated_steps += cut
             self.opt_cache[key] = hit
         return hit
@@ -331,22 +394,31 @@ class _Solver:
             self.exhausted = True
             return
         if i == len(self.complex):
-            val, assign = self.leaf(counts, locks)
+            val, assign = self.leaf(counts, locks) if self.fill else (0, ())
             if acc + val > self.best:
                 self.best = acc + val
                 self.best_plan = list(self.path)
                 self.best_fill = (counts, assign)
             return
         ub = sum(k * s for k, s in zip(counts, self.suffix[i]))
+        if self.cap is not None:
+            ub = min(ub, self.cap - acc)
         if acc + ub <= self.best:
             self.pruned_bound += 1
             return
-        key = (i, counts, locks, used)
-        seen = self.tt.get(key)
-        if seen is not None and seen >= acc:
-            self.pruned_tt += 1
-            return
-        self.tt[key] = acc
+        if self.cap is None:
+            key = (i, counts, locks, used)
+            seen = self.tt.get(key)
+            if seen is not None and seen >= acc:
+                self.pruned_tt += 1
+                return
+            self.tt[key] = acc
+        else:  # with a cap a larger prefix does not dominate: only skip exact repeats
+            key = (i, counts, locks, used, acc)
+            if key in self.tt:
+                self.pruned_tt += 1
+                return
+            self.tt[key] = acc
 
         rule = self.complex[i]
         group_ok = rule.group is None or all(g != rule.group or rid == rule.id for g, rid in locks)
@@ -355,22 +427,24 @@ class _Solver:
             if rule.group is not None and (rule.group, rule.id) not in locks:
                 new_locks = tuple(sorted(locks + ((rule.group, rule.id),)))
             for opt in self.options(i, counts):
+                if self.cap is not None and acc + opt.value > self.cap:
+                    continue
                 nc = list(counts)
                 for c in opt.consumption:
                     nc[c] -= 1
-                self.path.append((rule.id, opt.consumption, opt.saving))
-                self.dfs(i, tuple(nc), new_locks, used + 1, acc + opt.saving)
+                self.path.append((rule.id, opt.consumption, opt.saving, opt.value))
+                self.dfs(i, tuple(nc), new_locks, used + 1, acc + opt.value)
                 self.path.pop()
                 if self.exhausted:
                     return
         self.dfs(i + 1, counts, locks, 0, acc)
 
     def greedy(self) -> tuple[int, list]:
-        """Baseline: repeatedly take the single biggest saving available
-        (ties -> canonical rule order). Seeds the incumbent so bound pruning
-        works from the first node, and is the fallback if the budget runs out.
-        Incremental: a rule's best option is recomputed only when one of the
-        classes it can use was consumed."""
+        """Baseline: repeatedly take the single most valuable application
+        (ties -> canonical rule order) that still fits under the cap. Seeds
+        the incumbent so bound pruning works from the first node, and is the
+        fallback if the budget runs out. Without a cap it is incremental: a
+        rule's best option is recomputed only once it is no longer feasible."""
         counts = list(self.counts0)
         plan: list = []
         locks: dict[str, str] = {}
@@ -380,11 +454,13 @@ class _Solver:
         top: dict[int, Option | None] = {}
         dirty = set(range(len(rules)))
         while True:
+            room = None if self.cap is None else self.cap - total
             for k in sorted(dirty):
-                opts, cut = options_for(rules[k], tuple(counts), self.prices)
+                opts, cut = options_for(rules[k], tuple(counts), self.prices, self.stack)
                 self.truncated_steps += cut
+                if room is not None:
+                    opts = [o for o in opts if o.value <= room]
                 top[k] = opts[0] if opts else None
-            dirty = set()
             best = None
             for k, r in enumerate(rules):
                 opt = top.get(k)
@@ -394,7 +470,7 @@ class _Solver:
                     continue
                 if r.max_apps is not None and used.get(r.id, 0) >= r.max_apps:
                     continue
-                if best is None or opt.saving > best[1].saving:
+                if best is None or opt.value > best[1].value:
                     best = (k, opt)
             if best is None:
                 return total, plan
@@ -405,11 +481,14 @@ class _Solver:
             used[r.id] = used.get(r.id, 0) + 1
             if r.group is not None:
                 locks[r.group] = r.id
-            total += opt.saving
-            plan.append((r.id, opt.consumption, opt.saving))
-            # Options only disappear as counts fall, so a rule's cached best
-            # option stays its best while it is still feasible.
-            dirty = {j for j, o in top.items() if o is not None and not _feasible(o, counts)}
+            total += opt.value
+            plan.append((r.id, opt.consumption, opt.saving, opt.value))
+            if self.cap is None:
+                # Options only disappear as counts fall, so a rule's cached best
+                # option stays its best while it is still feasible.
+                dirty = {j for j, o in top.items() if o is not None and not _feasible(o, counts)}
+            else:
+                dirty = set(range(len(rules)))  # the room shrank: recompute
 
 
 def _classes_of(rule: SRule) -> frozenset[int]:
@@ -422,10 +501,8 @@ def _classes_of(rule: SRule) -> frozenset[int]:
 
 def _restrict(rule: SRule, idx: list[int]) -> SRule:
     pick = lambda t: tuple(t[i] for i in idx)  # noqa: E731
-    from dataclasses import replace
-
     if rule.kind == UNIT:
-        return replace(rule, unit_saving=pick(rule.unit_saving))
+        return replace(rule, unit_saving=pick(rule.unit_saving), unit_value=pick(rule.unit_value))
     if rule.kind == BXGY:
         return replace(rule, buy_ok=pick(rule.buy_ok), get_ok=pick(rule.get_ok))
     return replace(rule, comp_ok=tuple(pick(ok) for ok in rule.comp_ok))
@@ -434,7 +511,7 @@ def _restrict(rule: SRule, idx: list[int]) -> SRule:
 def components(rules: list[SRule]) -> list[list[int]]:
     """Split rules into independent groups: two rules interact only if they
     can use a common unit class or share an exclusivity group. Each component
-    is solved on its own and the savings add up exactly."""
+    is solved on its own and the values add up exactly."""
     parent = list(range(len(rules)))
 
     def find(a):
@@ -457,41 +534,54 @@ def components(rules: list[SRule]) -> list[list[int]]:
     return sorted(comps.values(), key=lambda g: g[0])
 
 
-def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict | None = None) -> SearchResult:
+def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict | None = None,
+          stack=None, cap: int | None = None) -> SearchResult:
     """`rules` must already be in canonical order. The node budget is shared
     across components in a fixed order, so the result is deterministic.
     `cache` (optional) memoises component results across calls that differ
-    only in which rules are excluded (the order-layer enumeration)."""
-    out = SearchResult(saving=0, applications=[], fill=[], stats={"components": 0,
-                       "pruned_by_bound": 0, "pruned_by_transposition": 0,
-                       "truncated_option_steps": 0, "fill_group_fallbacks": 0})
+    only in which rules are excluded (the order-layer enumeration).
+    `stack[c]`: stackable percentages (bps) of class c. `cap`: max total value
+    (net-subtotal threshold); with a cap everything is one problem."""
+    n = len(prices)
+    stack = tuple(stack) if stack is not None else ((),) * n
+    out = SearchResult(saving=0, value=0, applications=[], fill=[], stats={
+        "components": 0, "pruned_by_bound": 0, "pruned_by_transposition": 0,
+        "truncated_option_steps": 0, "fill_group_fallbacks": 0})
     remaining = budget
-    for comp in components(rules):
+    groups = components(rules) if cap is None else ([list(range(len(rules)))] if rules else [])
+    for comp in groups:
         crules = [rules[i] for i in comp]
-        key = tuple(r.id for r in crules)
+        key = (tuple(r.id for r in crules), cap)
         hit = cache.get(key) if cache is not None else None
         if hit is None:
             cls = sorted(set().union(*(_classes_of(r) for r in crules)))
             if not cls:
                 continue
             sub_rules = [_restrict(r, cls) for r in crules]
-            s = _Solver([prices[c] for c in cls], [counts[c] for c in cls], sub_rules, max(remaining, 1))
-            greedy, greedy_plan = s.greedy()
-            s.best, s.best_plan, s.best_fill = greedy, greedy_plan, ()
+            s = _Solver([prices[c] for c in cls], [counts[c] for c in cls], sub_rules, max(remaining, 1),
+                        stack=[stack[c] for c in cls], cap=cap)
+            gval, gplan = s.greedy()
+            s.best, s.best_plan, s.best_fill = gval, gplan, ()
             s.dfs(0, s.counts0, (), 0, 0)
-            apps = [(rid, tuple(cls[c] for c in cons), sav) for rid, cons, sav in s.best_plan]
+            apps = [(rid, tuple(cls[c] for c in cons), sav) for rid, cons, sav, _ in s.best_plan]
+            saving = sum(a[2] for a in apps)
             fill = []
             if s.best_fill:
                 left, assign = s.best_fill
-                fill = [(a[0], cls[c], left[c], a[1]) for c, a in enumerate(assign) if a is not None and left[c] > 0]
-            hit = (s.best, greedy, apps, fill, s.nodes, s.exhausted,
+                for c, a in enumerate(assign):
+                    if a is not None and left[c] > 0:
+                        fill.append((a[0], cls[c], left[c], a[1]))
+                        saving += left[c] * a[1]
+            hit = (s.best, saving, gval, sum(p[2] for p in gplan), apps, fill, s.nodes, s.exhausted,
                    s.pruned_bound, s.pruned_tt, s.truncated_steps, s.fill_fallbacks)
             if cache is not None:
                 cache[key] = hit
-        best, greedy, apps, fill, nodes, exhausted, pb, ptt, cut, ffb = hit
+        value, saving, gval, gsav, apps, fill, nodes, exhausted, pb, ptt, cut, ffb = hit
         remaining -= nodes
-        out.saving += best
-        out.greedy_saving += greedy
+        out.value += value
+        out.saving += saving
+        out.greedy_value += gval
+        out.greedy_saving += gsav
         out.nodes += nodes
         out.exhausted |= exhausted
         out.stats["components"] += 1
