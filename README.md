@@ -14,12 +14,44 @@ On top of the core it has:
 
 The design, its trade-offs and failure modes are in **[DESIGN.md](DESIGN.md)**.
 
+## Evaluators: start here (3 commands)
+
+```bash
+docker compose up --build -d
+docker compose run --rm harness python -m harness.demo                 # 2-minute narrated tour of every claim
+docker compose run --rm harness python -m harness.compare_strategies   # vs. how commercial engines stack promotions
+```
+
+### Why search instead of a priority order?
+
+Mainstream commerce platforms decide stacking with a hand-maintained order:
+
+| Platform | How it combines promotions |
+|---|---|
+| commercetools | Cart discounts apply in rank (sort-order) order; a discount can stop further discounts (`StopAfterThisDiscount`). Its own training material notes that a higher-ranked "10% off" wins even when a "$5 off" was the better deal. |
+| Salesforce B2C Commerce | Promotions are processed in a fixed class order, controlled by rank and exclusivity. |
+| Oracle Commerce | Within a stacking rule, promotions apply by priority; among mutually exclusive rules, the highest priority wins and the rest are skipped. |
+| HCL Commerce | Priority order; when priorities are equal, the engine picks at random. |
+| Talon.One | An evaluation group can apply only the campaign with the highest discount, a choice made between whole campaigns. |
+
+This engine instead **searches** for the cheapest valid assignment of units to deals, with deterministic tie-breaks. Ranks only break ties, so nobody has to keep an ordering right by hand. `harness/compare_strategies.py` prices the same carts through the same engine with only the item strategy swapped:
+
+| Strategy (300 realistic carts, 500 rules) | Carts where the customer overpays | Overpayment |
+|---|---|---|
+| Rank order (the model above) | 299 / 300 | 7.4% of total spend (worst cart +38.81) |
+| Biggest saving first (greedy) | 129 / 300 | 0.19% of spend (worst cart +4.03) |
+| This engine | never beaten (asserted on every cart) | — |
+
+Caveat: ranks in the synthetic rule set are random. Real merchandisers tune ranks, so a real catalogue would show a smaller gap. But a tuned order is still a guess that goes stale whenever a rule changes, and it can't resolve cases where the right order depends on the cart (golden carts G19, G23–G31).
+
+Sources: [commercetools: how cart discounts work](https://docs.commercetools.com/learning-price-and-discount-your-products/cart-discounts/how-cart-discounts-work), [commercetools: best deal mode](https://docs.commercetools.com/certifications/composable-commerce-functional-refresher-2026/pricing-and-discounts), [Salesforce B2C promotion controls](https://trailhead.salesforce.com/content/learn/modules/b2c-campaigns-and-promotions/b2c-explore-discount-types-promotion-controls), [Oracle Commerce stacking rules](https://docs.oracle.com/cd/E80490_01/Cloud.16-6/UsingCC/html/s1114understandstackingrules01.html), [HCL Commerce combining promotions](https://help.hcl-software.com/commerce/8.0.0/management-center/concepts/cprcombinepromo.html), [Talon.One campaign evaluation](https://docs.talon.one:443/docs/product/applications/managing-campaign-evaluation).
+
 ## Run it
 
 ```bash
 docker compose up --build -d          # postgres + 2 app replicas (:8001, :8002) + nginx (:8080)
 docker compose run --rm harness       # golden pack, 200-way race, load test, invariant checker
-docker compose run --rm harness pytest -q          # 132 tests (unit, property, Postgres concurrency, HTTP)
+docker compose run --rm harness pytest -q          # 133 tests (unit, property, Postgres concurrency, HTTP)
 docker compose down -v
 ```
 
@@ -99,7 +131,7 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit gets at most one
 
 The M4 figures above predate the stackable, net-threshold, returns, drafts and observability additions. With those added, the same harness on a 2-vCPU dev box (servers, Postgres and load generator sharing 2 cores) gives server p95 18.5 ms at 60 rps, and every check passes. The engine alone, on 300 realistic carts with the new rule mix, has p95 10.9 ms.
 
-From the test suite (`pytest`, 132 tests):
+From the test suite (`pytest`, 133 tests):
 - **Brute force:** 1,000/1,000 random carts, including stackable rules and net thresholds, equal an independent brute-force solver. Three deliberately broken mutants are each caught: greedy only, saving instead of value, and the net cap ignored.
 - **Determinism:** the same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output. Shuffling the rule order in the JSON never changes a price or trace (300 random cases).
 - **Concurrency:** returns never over-refund, and the 30-day race holds across two connection pools.
@@ -130,6 +162,6 @@ app/pricing/   rules.py (JSON DSL) · compiler.py (index) · search.py (branch-a
 app/           main.py (HTTP) · versions.py (snapshots, notify + poll) · orders.py (claims, returns) · partitions.py
                observability.py (Prometheus, OpenTelemetry) · schema.sql
 tests/         unit, property (Hypothesis), brute-force reference, golden pack, Postgres concurrency, HTTP API
-harness/       datagen · golden_cases (40 carts) · golden · redeem_race · load · check_invariants · run_all.sh
+harness/       demo · compare_strategies · datagen · golden_cases (40 carts) · golden · redeem_race · load · check_invariants · run_all.sh
 deploy/        nginx.conf · prometheus.yml
 ```

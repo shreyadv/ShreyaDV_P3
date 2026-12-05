@@ -54,6 +54,7 @@
   - Greedy seeds the incumbent, so the result is never worse than greedy.
 - **Cost and latency.** The bounds are a node budget (3,000), per-step caps (1,000 combinations scanned, 24 branches kept), at most 1,024 order-layer combinations, and a fill-group fallback. All are deterministic counts, not timeouts, and any bound that bites makes `exact=false`. On 300 realistic carts (500 rules including stackable and net rules, 30 lines): engine p95 ≈ 11 ms, exact on 298/300. A deliberately dense cart takes about 1.5 s and is flagged.
 - **Determinism and tie-break.** Fixed rule order (priority desc, then id asc), fixed option order, and the incumbent is replaced only on a strict improvement. Nothing iterates a `set` (tested across hash seeds and shuffled JSON).
+- **Versus industry practice.** commercetools, Salesforce B2C, Oracle and HCL decide stacking by a hand-set rank or priority order. On the same 300 carts, rank order overcharges 299 of them (7.4% of spend; synthetic ranks), and greedy overcharges 129. The search is never beaten (`harness/compare_strategies.py`, asserted in tests).
 - **Proof of correctness.** Hypothesis compares 1,000 random rule sets and carts, every feature included, against an independent brute-force solver that enumerates every achievable value. Three mutants are caught: greedy only, saving instead of value, and the cap ignored. The 40-cart golden pack is hand-computed (10 carts where greedy is wrong).
 
 ## 5. Consistency model
