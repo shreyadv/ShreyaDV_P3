@@ -126,9 +126,9 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit gets at most one
 | 200 concurrent redemptions of a 30-day offer, one customer, both replicas | exactly 1 wins; 199 re-priced without it, reason in trace |
 | 20 concurrent `POST /orders` for one quote | 1 order |
 | Load: **200 rps × 30 s**, 30-line carts, 500 rules (incl. stackable and net-threshold rules), new version published mid-run | 6,000/6,000 succeeded (201), 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
-| Latency at 200 rps | server-side p95 **8.9 ms** (p99 17.7 ms); engine p95 7.1 ms; client-side p95 10.0 ms. Target: under 50 ms |
-| Offline checker (reads the DB directly) | 6,243 quotes and 202 orders consistent; 300 offline replays identical |
-| Search exactness | M4 run on the previous build: 61 of 6,000 (1.0%) hit a bound. After the exact subset-sum leaf (below): 0 of 1,200 load-test carts in a sweep, 4 of 2,400 (0.17%) in a live load run. A bounded result is still never worse than greedy and is flagged `exact: false`. |
+| Latency at 200 rps | server-side p95 **9.6 ms** (p99 26.0 ms); engine p95 7.3 ms; client-side p95 15.8 ms. Target: under 50 ms |
+| Offline checker (reads the DB directly) | 6,242 quotes and 202 orders consistent; 300 offline replays identical |
+| Search exactness | **5 of 6,000 (0.08%)** hit a deterministic bound, down from 61 before the exact subset-sum leaf. A bounded result is still never worse than greedy and is flagged `exact: false`. |
 
 From the test suite (`pytest`, 134 tests):
 - **Brute force:** 1,000/1,000 random carts, including stackable rules and net thresholds, equal an independent brute-force solver. Three deliberately broken mutants are each caught: greedy only, saving instead of value, and the net cap ignored.
@@ -139,7 +139,7 @@ From the test suite (`pytest`, 134 tests):
 
 ## Known limits
 
-- **Search bounds.** The search is exact on all 1,200 load-test carts in a sweep, and on 99.8% in a live load run. When a deterministic bound bites (node budget, total-combinations budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 2 s.
+- **Search bounds.** The search is exact on all 1,200 load-test carts in a sweep, and on 99.92% of quotes in the 200 rps run. When a deterministic bound bites (node budget, total-combinations budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 2 s.
 - **Stackable rules** are percent-only and cannot be grouped or capped, so their effect stays exactly computable per unit.
 - **Approvals.** `X-Author` is self-declared. The four-eyes check stops accidents, not a determined insider holding the admin key; a real identity provider would close that.
 - **Activation timing.** Activation is pushed by LISTEN/NOTIFY, with a 250 ms poll as backup. It relies on replica clocks agreeing to within about a second (NTP in production). A replica that misses both keeps serving the previous version briefly, and never mixes versions.
