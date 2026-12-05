@@ -149,10 +149,15 @@ From the test suite (`pytest`, 134 tests):
 
 ## Next week
 
-1. Move the search hot loop to Rust or Cython, to bring the pathological dense case (about 2 s) well under a second. It was left out because native builds for every target platform can't be verified in the time available, and realistic carts already price in about 12 ms, exactly.
-2. Add fixed-amount stackable promotions, and returns that re-price the remaining basket when a deal is broken (today a refund uses the stored allocation).
-3. Use real identities for publishing (OIDC, not a shared key plus `X-Author`), and add rule-level approvals.
-4. Export OpenTelemetry metrics and logs as well as traces, and add per-rule redemption dashboards.
+1. **Branch, channel and date-window conditions.** Rules like `branches: ["B04"]`, `channels: ["app", "till"]` and `valid_from` / `valid_to`. The quote already carries `branch_id`; the checks would go in the eligibility step, so the search doesn't change. This is the most valuable real-world gap.
+2. **Buy-X-get-Y at a percentage** ("buy 2, get the 3rd at 50% off"), not only free. It's one more field on the rule and a different saving per application; the search already handles any saving.
+3. **A fully specified tie-break.** Today ties resolve deterministically (greedy seed, then canonical search order). Next would be a documented total order on plans (e.g. compare application counts rule by rule in priority order), checked against the brute-force solver on ties too, not only on totals.
+4. **Publish-and-wait.** `POST /rulesets/{v}/publish?wait=true` that returns only once every replica reports the version active. That makes the rollout explicit to the caller, on top of today's scheduled activation and NOTIFY.
+5. **An alternative 30-day guard to evaluate:** a Postgres exclusion constraint (`btree_gist`) over (customer, offer, validity range), compared with today's conditional upsert on one row per (customer, offer) for contention and for audit history.
+6. **Move the search hot loop to Rust or Cython**, to bring the pathological dense case (about 2 s) well under a second. It was left out because native builds for every target platform can't be verified in the time available, and realistic carts already price in about 12 ms, exactly.
+7. Add fixed-amount stackable promotions, and returns that re-price the remaining basket when a deal is broken (today a refund uses the stored allocation).
+8. Use real identities for publishing (OIDC, not a shared key plus `X-Author`), and add rule-level approvals.
+9. Export OpenTelemetry metrics and logs as well as traces, and add per-rule redemption dashboards.
 
 ## Layout
 
