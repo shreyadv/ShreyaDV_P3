@@ -4,3 +4,5 @@ __pycache__/
 .hypothesis/
 *.zip
 harness/out/
+# Prometheus multiprocess metric files
+*.db

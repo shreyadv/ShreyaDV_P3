@@ -17,6 +17,10 @@ import os
 # Multiprocess mode needs its directory to exist before the first metric is
 # created. The app's start command creates it; anything else that imports
 # this module (tests, the harness, a shell) must not crash because it is missing.
+if os.environ.get("PROMETHEUS_MULTIPROC_DIR", None) == "":
+    # prometheus_client treats a set-but-empty variable as "write metric files
+    # into the current directory"; empty must mean single-process mode.
+    del os.environ["PROMETHEUS_MULTIPROC_DIR"]
 if os.getenv("PROMETHEUS_MULTIPROC_DIR"):
     os.makedirs(os.environ["PROMETHEUS_MULTIPROC_DIR"], exist_ok=True)
 
