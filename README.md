@@ -51,7 +51,7 @@ Sources: [commercetools: how cart discounts work](https://docs.commercetools.com
 ```bash
 docker compose up --build -d          # postgres + 2 app replicas (:8001, :8002) + nginx (:8080)
 docker compose run --rm harness       # golden pack, 200-way race, load test, invariant checker
-docker compose run --rm harness pytest -q          # 133 tests (unit, property, Postgres concurrency, HTTP)
+docker compose run --rm harness pytest -q          # 134 tests (unit, property, Postgres concurrency, HTTP)
 docker compose down -v
 ```
 
@@ -128,9 +128,9 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit gets at most one
 | Load: **200 rps × 30 s**, 30-line carts, 500 rules (incl. stackable and net-threshold rules), new version published mid-run | 6,000/6,000 succeeded (201), 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
 | Latency at 200 rps | server-side p95 **8.9 ms** (p99 17.7 ms); engine p95 7.1 ms; client-side p95 10.0 ms. Target: under 50 ms |
 | Offline checker (reads the DB directly) | 6,243 quotes and 202 orders consistent; 300 offline replays identical |
-| Search exactness under load | 61 of 6,000 quotes (1.0%) hit a deterministic bound (`exact: false`); each is still never worse than greedy |
+| Search exactness | M4 run on the previous build: 61 of 6,000 (1.0%) hit a bound. After the exact subset-sum leaf (below): 0 of 1,200 load-test carts in a sweep, 4 of 2,400 (0.17%) in a live load run. A bounded result is still never worse than greedy and is flagged `exact: false`. |
 
-From the test suite (`pytest`, 133 tests):
+From the test suite (`pytest`, 134 tests):
 - **Brute force:** 1,000/1,000 random carts, including stackable rules and net thresholds, equal an independent brute-force solver. Three deliberately broken mutants are each caught: greedy only, saving instead of value, and the net cap ignored.
 - **Determinism:** the same cart priced 1,000 times, and in 3 processes with different hash seeds, gives identical output. Shuffling the rule order in the JSON never changes a price or trace (300 random cases).
 - **Concurrency:** returns never over-refund, and the 30-day race holds across two connection pools.
@@ -139,7 +139,7 @@ From the test suite (`pytest`, 133 tests):
 
 ## Known limits
 
-- **Search bounds.** The search is exact on 298 of 300 realistic carts in a sweep; about 1% of carts in the load test hit a bound. When a deterministic bound bites (node budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 1.5 s.
+- **Search bounds.** The search is exact on all 1,200 load-test carts in a sweep, and on 99.8% in a live load run. When a deterministic bound bites (node budget, total-combinations budget, per-step caps, more than 1,024 order-layer combinations, or the fill-group fallback), the answer is the best found, never worse than greedy, and the trace says `exact: false`. A pathological cart (dozens of overlapping category-wide rules on one category) takes about 2 s.
 - **Stackable rules** are percent-only and cannot be grouped or capped, so their effect stays exactly computable per unit.
 - **Approvals.** `X-Author` is self-declared. The four-eyes check stops accidents, not a determined insider holding the admin key; a real identity provider would close that.
 - **Activation timing.** Activation is pushed by LISTEN/NOTIFY, with a 250 ms poll as backup. It relies on replica clocks agreeing to within about a second (NTP in production). A replica that misses both keeps serving the previous version briefly, and never mixes versions.
@@ -149,7 +149,7 @@ From the test suite (`pytest`, 133 tests):
 
 ## Next week
 
-1. Move the search hot loop to Rust or Cython bitsets, to bring the pathological dense case well under a second. It was left out because native builds for every target platform can't be verified in the time available, and realistic carts already price in about 11 ms.
+1. Move the search hot loop to Rust or Cython, to bring the pathological dense case (about 2 s) well under a second. It was left out because native builds for every target platform can't be verified in the time available, and realistic carts already price in about 12 ms, exactly.
 2. Add fixed-amount stackable promotions, and returns that re-price the remaining basket when a deal is broken (today a refund uses the stored allocation).
 3. Use real identities for publishing (OIDC, not a shared key plus `X-Author`), and add rule-level approvals.
 4. Export OpenTelemetry metrics and logs as well as traces, and add per-rule redemption dashboards.

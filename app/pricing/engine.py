@@ -30,7 +30,7 @@ from .rules import Bundle, BuyXGetY, FixedOff, OrderThreshold, PercentOff, pct_o
 from .search import BUNDLE, BXGY, UNIT, SRule, final_price, options_for, solve, unit_order
 from .spread import spread
 
-ENGINE_VERSION = "1.1"  # bump when pricing semantics change; stored with every quote
+ENGINE_VERSION = "1.2"  # bump when pricing semantics change; stored with every quote
 DEFAULT_NODE_BUDGET = 3_000
 MAX_ORDER_COMBOS = 1024
 

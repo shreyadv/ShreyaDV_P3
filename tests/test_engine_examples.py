@@ -230,3 +230,18 @@ def test_stackable_rule_cannot_be_grouped_or_capped():
         with pytest.raises(ValidationError):
             parse_ruleset({"rules": [{"id": "S", "kind": "percent_off", "target": {"skus": ["x"]}, "percent": 5,
                                       "stackable": True, **extra}]})
+
+
+def test_net_threshold_prefers_smaller_discounts_that_fill_the_room_exactly():
+    """Room for item discounts is 2000-1900 = 100. A gives 60 per unit, B gives
+    50. Biggest-first fits one A (60). The exact subset-sum finds B+B = 100:
+    1900 - 500 = 1400, versus 1940 - 500 = 1440."""
+    a = {"id": "A", "kind": "fixed_off", "target": {"skus": ["x"]}, "amount": 60}
+    b = {"id": "B", "kind": "fixed_off", "target": {"skus": ["x"]}, "amount": 50}
+    net = {"id": "NET", "kind": "order_threshold", "min_subtotal": 1900, "amount": 500, "threshold_on": "net"}
+    lines = [L("1", "x", 1000, 2)]
+    res = run([a, b, net], lines)
+    assert res["total"] == 1400
+    assert res["trace"]["search"]["exact"] is True
+    from tests.reference import brute_force_total
+    assert brute_force_total({"rules": [a, b, net]}, lines) == 1400

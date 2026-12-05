@@ -47,8 +47,9 @@ Search: depth-first branch-and-bound
   optimal it wins (greedy breaks its own ties by priority desc, rule id asc);
   otherwise the first optimal plan in canonical depth-first order wins.
 * Bounds, not timeouts: a NODE budget per cart and a cap on branches per step
-  (MAX_SCAN / MAX_BRANCH), plus a cap on conflicting fill-rule groups at a
-  leaf (MAX_FILL_GROUP_COMBOS). All are deterministic, so even a truncated search
+  (MAX_SCAN / MAX_BRANCH), a total combinations budget per cart
+  (MAX_TOTAL_SCAN, which caps worst-case latency), plus a cap on conflicting
+  fill-rule groups at a leaf (MAX_FILL_GROUP_COMBOS). All are deterministic, so even a truncated search
   gives the same answer on every machine. When any bound bites, the trace
   says exact=false. Realistic carts finish well inside both bounds.
 
@@ -65,11 +66,13 @@ Net-subtotal thresholds: an optional CAP on total value
 -------------------------------------------------------
 An order rule checked against the post-item subtotal needs
 final_item_total = base_total - value >= threshold, i.e. value <= cap. With
-a cap the problem is a knapsack: components are no longer independent and
-"take every unit's best fill rule" may overshoot, so every rule is branched
-on, options that would exceed the cap are skipped, and the bound is
-min(bound, cap - value_so_far). The transposition table then only prunes
-exact repeats (a bigger prefix no longer dominates: it leaves less room).
+a cap the problem is a knapsack: components are no longer independent, so
+the cart is solved as one problem. Deal rules (buy-X-get-Y, bundles, capped
+rules) are branched on, skipping options that would exceed the cap, with the
+bound min(bound, cap - value_so_far). The per-unit rules at each leaf become
+an exact SUBSET-SUM over the remaining room, solved with a bitset (Python big
+integers as bit arrays). The transposition table then only prunes exact
+repeats (a bigger prefix no longer dominates: it leaves less room).
 """
 from __future__ import annotations
 
@@ -83,8 +86,11 @@ from .spread import spread
 UNIT, BXGY, BUNDLE = "unit", "bxgy", "bundle"
 MAX_FILL_GROUP_COMBOS = 256
 # Search bounds (deterministic, so a truncated answer is still reproducible):
-MAX_SCAN = 1000  # unit-class combinations examined per (rule, state)
-MAX_BRANCH = 24  # best options kept as branches per (rule, state)
+MAX_SCAN = 3000  # unit-class combinations examined per (rule, state)
+MAX_BRANCH = 64  # best options kept as branches per (rule, state)
+GREEDY_SCAN = 1000  # combinations the greedy seed examines per step
+MAX_SUBSET_SUM_WORK = 50_000_000  # room x units bits for the capped leaf
+MAX_TOTAL_SCAN = 200_000  # combinations the search may examine per problem, all steps together (worst-case latency cap)
 
 
 def final_price(x: int, stack_bps: tuple[int, ...]) -> int:
@@ -192,7 +198,8 @@ def _bxgy_saving(rule: SRule, classes: tuple[int, ...], prices: tuple[int, ...])
 
 
 def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...], stack=None,
-                max_scan: int = MAX_SCAN, max_branch: int = MAX_BRANCH) -> tuple[list[Option], bool]:
+                max_scan: int = MAX_SCAN, max_branch: int = MAX_BRANCH, counter: list | None = None
+                ) -> tuple[list[Option], bool]:
     """Distinct ways to apply ONE application of `rule`, best value first.
 
     Returns (options, truncated). Enumeration visits expensive classes first
@@ -246,6 +253,8 @@ def options_for(rule: SRule, counts: tuple[int, ...], prices: tuple[int, ...], s
             return True
 
         rec(0, [])
+    if counter is not None:
+        counter[0] += scanned + len(found)
     opts = []
     for cons, sav in found.items():
         val = rule.unit_value[cons[0]] if rule.kind == UNIT else app_value(cons, sav, prices, stack)
@@ -296,18 +305,18 @@ class _Solver:
         self.stack = tuple(stack) if stack is not None else ((),) * self.n
         self.cap = cap
         self.ordered = list(rules)  # canonical order (caller sorts)
-        if cap is None:
-            self.complex = [r for r in rules if not r.is_fill]
-            self.fill = [r for r in rules if r.is_fill]
-        else:  # knapsack mode: branch on everything, including per-unit rules
-            self.complex = list(rules)
-            self.fill = []
+        # Per-unit (fill) rules are never branched on: at each leaf they are
+        # solved exactly, by "best rule per unit" without a cap, or by an exact
+        # bitset subset-sum under a cap (see _subset_sum).
+        self.complex = [r for r in rules if not r.is_fill]
+        self.fill = [r for r in rules if r.is_fill]
         self.budget = budget
         self.nodes = 0
         self.pruned_bound = 0
         self.pruned_tt = 0
         self.truncated_steps = 0
         self.fill_fallbacks = 0
+        self.scan = [0]  # shared across all options_for calls of this cart
         self.exhausted = False
         self.best = -1
         self.best_plan: list = []
@@ -335,9 +344,12 @@ class _Solver:
             else:
                 self.fill_groups.setdefault(r.group, []).append(r)
 
-    # -- leaf: exact assignment of leftover units to fill rules (no cap)
-    def leaf(self, counts, locks):
-        key = (counts, locks)
+    # -- leaf: exact assignment of leftover units to fill rules
+    def leaf(self, counts, locks, room=None):
+        """Returns (value, fill) with fill = [(rule id, class, units, saving per unit)].
+        room=None: every unit takes its most valuable allowed rule.
+        room=k   : total value must stay <= k (net-threshold cap): exact subset-sum."""
+        key = (counts, locks, room)
         hit = self.leaf_cache.get(key)
         if hit is not None:
             return hit
@@ -358,33 +370,98 @@ class _Solver:
         else:
             iterator = itertools.product(*choices) if choices else [()]
 
-        best_val, best_assign = -1, ()
+        best_val, best_fill = -1, []
         for combo in iterator:
             allowed = self.fill_free + list(combo)
-            assign = []
-            val = 0
-            for c in range(self.n):
-                if not counts[c]:
-                    assign.append(None)
-                    continue
-                top, top_v = None, 0
-                for r in allowed:  # canonical order: strict > keeps the first
-                    if r.unit_value[c] > top_v:
-                        top, top_v = r, r.unit_value[c]
-                assign.append((top.id, top.unit_saving[c], top_v) if top else None)
-                val += counts[c] * top_v
+            if room is None:
+                fill, val = [], 0
+                for c in range(self.n):
+                    if not counts[c]:
+                        continue
+                    top, top_v = None, 0
+                    for r in allowed:  # canonical order: strict > keeps the first
+                        if r.unit_value[c] > top_v:
+                            top, top_v = r, r.unit_value[c]
+                    if top is not None:
+                        fill.append((top.id, c, counts[c], top.unit_saving[c]))
+                        val += counts[c] * top_v
+            else:
+                val, fill = self._subset_sum(counts, allowed, room)
             if val > best_val:
-                best_val, best_assign = val, tuple(assign)
-        res = (best_val, best_assign)
+                best_val, best_fill = val, fill
+        res = (best_val, best_fill)
         self.leaf_cache[key] = res
         return res
+
+    def _subset_sum(self, counts, allowed, room):
+        """Maximise the total value of per-unit discounts without exceeding
+        `room`. Each unit takes one of its allowed rules' values, or nothing
+        (a lower-value rule can fill the room better than the best one).
+
+        Exact bitset dynamic programme: bit t of `reach` means "a total of
+        exactly t is achievable". Adding a unit with option values v1..vk is
+        reach |= (reach << v1) | ... | (reach << vk), masked to room+1 bits.
+        Python's arbitrary-precision ints make each step a few machine-level
+        shifts over room/64 words. The answer is the highest set bit; the
+        choices are recovered by walking the saved bitsets backwards."""
+        if room <= 0:
+            return 0, []
+        units = []
+        for c in range(self.n):
+            if not counts[c]:
+                continue
+            seen, opts = set(), []
+            for r in allowed:  # canonical order; distinct values only
+                v = r.unit_value[c]
+                if 0 < v <= room and v not in seen:
+                    seen.add(v)
+                    opts.append((v, r.unit_saving[c], r.id))
+            if opts:
+                opts.sort(key=lambda o: -o[0])
+                units.extend([(c, opts)] * counts[c])
+        if not units:
+            return 0, []
+        if room * len(units) > MAX_SUBSET_SUM_WORK:
+            # Astronomically large money values: fall back to largest-first,
+            # reported as inexact. Never reached with real prices.
+            self.fill_fallbacks += 1
+            total, picks = 0, {}
+            for c, opts in units:
+                for v, sav, rid in opts:
+                    if total + v <= room:
+                        total += v
+                        picks[(c, rid, sav)] = picks.get((c, rid, sav), 0) + 1
+                        break
+            return total, [(rid, c, n, sav) for (c, rid, sav), n in sorted(picks.items())]
+        mask = (1 << (room + 1)) - 1
+        reach = [1]
+        for _, opts in units:
+            r = reach[-1]
+            nxt = r
+            for v, _, _ in opts:
+                nxt |= r << v
+            reach.append(nxt & mask)
+        total = t = reach[-1].bit_length() - 1
+        picks: dict = {}
+        for k in range(len(units) - 1, -1, -1):
+            prev = reach[k]
+            c, opts = units[k]
+            for v, sav, rid in opts:  # deterministic: prefer the bigger discount on this unit
+                if v <= t and (prev >> (t - v)) & 1:
+                    picks[(c, rid, sav)] = picks.get((c, rid, sav), 0) + 1
+                    t -= v
+                    break
+            # otherwise this unit takes nothing: (prev >> t) & 1 is then guaranteed
+        return total, [(rid, c, n, sav) for (c, rid, sav), n in sorted(picks.items())]
 
     def options(self, i, counts):
         key = (i, counts)
         hit = self.opt_cache.get(key)
         if hit is None:
-            hit, cut = options_for(self.complex[i], counts, self.prices, self.stack)
+            hit, cut = options_for(self.complex[i], counts, self.prices, self.stack, counter=self.scan)
             self.truncated_steps += cut
+            if self.scan[0] > MAX_TOTAL_SCAN:
+                self.exhausted = True  # deterministic: same cart, same count, same cut-off
             self.opt_cache[key] = hit
         return hit
 
@@ -394,11 +471,12 @@ class _Solver:
             self.exhausted = True
             return
         if i == len(self.complex):
-            val, assign = self.leaf(counts, locks) if self.fill else (0, ())
+            room = None if self.cap is None else self.cap - acc
+            val, fill = self.leaf(counts, locks, room) if self.fill else (0, [])
             if acc + val > self.best:
                 self.best = acc + val
                 self.best_plan = list(self.path)
-                self.best_fill = (counts, assign)
+                self.best_fill = fill
             return
         ub = sum(k * s for k, s in zip(counts, self.suffix[i]))
         if self.cap is not None:
@@ -426,7 +504,10 @@ class _Solver:
             new_locks = locks
             if rule.group is not None and (rule.group, rule.id) not in locks:
                 new_locks = tuple(sorted(locks + ((rule.group, rule.id),)))
-            for opt in self.options(i, counts):
+            opts = self.options(i, counts)
+            if self.exhausted:
+                return
+            for opt in opts:
                 if self.cap is not None and acc + opt.value > self.cap:
                     continue
                 nc = list(counts)
@@ -456,8 +537,14 @@ class _Solver:
         while True:
             room = None if self.cap is None else self.cap - total
             for k in sorted(dirty):
-                opts, cut = options_for(rules[k], tuple(counts), self.prices, self.stack)
-                self.truncated_steps += cut
+                # The greedy baseline always runs to completion (it is what
+                # "never worse than greedy" rests on), so it is not counted
+                # against MAX_TOTAL_SCAN; only the search after it is.
+                # Greedy only seeds the search, so it scans less; trimming its
+                # list does not make the final answer inexact (the search
+                # afterwards uses complete lists), so it is not counted.
+                opts, _ = options_for(rules[k], tuple(counts), self.prices, self.stack,
+                                      max_scan=GREEDY_SCAN, max_branch=1)
                 if room is not None:
                     opts = [o for o in opts if o.value <= room]
                 top[k] = opts[0] if opts else None
@@ -565,13 +652,8 @@ def solve(prices, counts, rules: list[SRule], budget: int = 3_000, cache: dict |
             s.dfs(0, s.counts0, (), 0, 0)
             apps = [(rid, tuple(cls[c] for c in cons), sav) for rid, cons, sav, _ in s.best_plan]
             saving = sum(a[2] for a in apps)
-            fill = []
-            if s.best_fill:
-                left, assign = s.best_fill
-                for c, a in enumerate(assign):
-                    if a is not None and left[c] > 0:
-                        fill.append((a[0], cls[c], left[c], a[1]))
-                        saving += left[c] * a[1]
+            fill = [(rid, cls[c], n, sav) for rid, c, n, sav in (s.best_fill or [])]
+            saving += sum(n * sav for _, _, n, sav in fill)
             hit = (s.best, saving, gval, sum(p[2] for p in gplan), apps, fill, s.nodes, s.exhausted,
                    s.pruned_bound, s.pruned_tt, s.truncated_steps, s.fill_fallbacks)
             if cache is not None:
