@@ -147,7 +147,7 @@ From the test suite (`pytest`, 134 tests):
 - **Quote retention.** Quotes older than 13 months (`QUOTE_RETENTION_MONTHS`) are dropped with their partition and can no longer be replayed. Orders keep their own copy of the price.
 - **Persistence is synchronous.** If Postgres is down, quotes fail rather than return prices that can't be audited.
 
-## Next week
+## Future improvements (what I'd do with another week)
 
 1. **Branch, channel and date-window conditions.** Rules like `branches: ["B04"]`, `channels: ["app", "till"]` and `valid_from` / `valid_to`. The quote already carries `branch_id`; the checks would go in the eligibility step, so the search doesn't change. This is the most valuable real-world gap.
 2. **Buy-X-get-Y at a percentage** ("buy 2, get the 3rd at 50% off"), not only free. It's one more field on the rule and a different saving per application; the search already handles any saving.
