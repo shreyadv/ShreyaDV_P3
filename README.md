@@ -125,11 +125,10 @@ A `target` is `{"skus": [...], "categories": [...]}`. Each unit gets at most one
 | Golden pack (40 hand-computed carts, 10 where greedy is wrong) | 40/40 correct over HTTP across replicas; greedy beaten on all 10; 40/40 replays match across 40 versions |
 | 200 concurrent redemptions of a 30-day offer, one customer, both replicas | exactly 1 wins; 199 re-priced without it, reason in trace |
 | 20 concurrent `POST /orders` for one quote | 1 order |
-| Load: **200 rps × 30 s**, 30-line carts, 500 rules, new version published mid-run | 6,000/6,000 succeeded (201), 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
-| Latency at 200 rps | server-side p95 **7.0 ms** (p99 12.3 ms); engine p95 5.1 ms; client-side p95 7.7 ms. Target: under 50 ms |
-| Offline checker (reads the DB directly) | 6,242 quotes and 202 orders consistent; 300 offline replays identical |
-
-The M4 figures above predate the stackable, net-threshold, returns, drafts and observability additions. With those added, the same harness on a 2-vCPU dev box (servers, Postgres and load generator sharing 2 cores) gives server p95 18.5 ms at 60 rps, and every check passes. The engine alone, on 300 realistic carts with the new rule mix, has p95 10.9 ms.
+| Load: **200 rps × 30 s**, 30-line carts, 500 rules (incl. stackable and net-threshold rules), new version published mid-run | 6,000/6,000 succeeded (201), 0 invariant errors, 0 mixed-version quotes, 200/200 replays match |
+| Latency at 200 rps | server-side p95 **8.9 ms** (p99 17.7 ms); engine p95 7.1 ms; client-side p95 10.0 ms. Target: under 50 ms |
+| Offline checker (reads the DB directly) | 6,243 quotes and 202 orders consistent; 300 offline replays identical |
+| Search exactness under load | 61 of 6,000 quotes (1.0%) hit a deterministic bound (`exact: false`); each is still never worse than greedy |
 
 From the test suite (`pytest`, 133 tests):
 - **Brute force:** 1,000/1,000 random carts, including stackable rules and net thresholds, equal an independent brute-force solver. Three deliberately broken mutants are each caught: greedy only, saving instead of value, and the net cap ignored.
